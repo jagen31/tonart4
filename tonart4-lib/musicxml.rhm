@@ -24,9 +24,9 @@ import:
 export:
   // coordinates / objects the pipeline uses
   duration tie voice
-  mxml_note mxml_rest music_rest time_sig divisions
+  mxml_note mxml_rest music_rest divisions
   music measure mxml_measure voice_at
-  mxml_chord note_group direction lyric set reset
+  mxml_chord note_group direction set reset
   // rewriters
   mxml_note_to_note mxml_rest_to_rest
   extract_mxml_chords mxml_chord_to_note_group ungroup_notes
@@ -67,10 +67,11 @@ define_object mxml_rest      // mxml_rest type
 define_object mxml_chord     // mxml_chord [[p,a,o], ...] type  (grouped notes)
 define_object note_group     // note_group [[p,a,o], ...]       (simultaneous notes)
 // music_rest now lives in private/lib.rhm (imported open); re-exported above
-define_object time_sig       // time_sig n d
+// `time_sig` now lives in private/lib.rhm (imported open), shared with LilyPond
 define_object divisions      // divisions n
 define_object direction      // direction "tonart-source"  (before interpreting)
-define_object lyric          // lyric "syllable"
+// `lyric` now lives in private/lib.rhm (imported open), shared with the LilyPond
+// engraver -- defining it here too made two objects collide when both were imported
 define_object set            // set <form>   -- hold a form from an instant
 define_object reset          // reset        -- ends the nearest open `set`
 
@@ -377,33 +378,10 @@ define_mapping_rewriter measure_to_music over measure:
 // inline a seq of music blocks into a `--` timeline
 // ---------------------------------------------------------------------
 
-meta:
-  fun music_end(mus):
-    def items = embed_items(mus)
-    for values(mx = 0) (e in items):
-      def en = expr_end(e)
-      if en && en > mx | en | mx
-
-define_mapping_rewriter inline_music_seq over seq:
-  fun (stx, s):
-    def init_start = expr_start(s) || 0
-    def ordered:
-      seq_items(s).sort(fun (a, b): (expr_single_index(a) || 0) < (expr_single_index(b) || 0))
-    // the seq's own coordinates (e.g. `voice`) to carry down onto the
-    // notes -- everything but the timeline/id coords this rewriter resets
-    def carry:
-      remove_from_ctxt(remove_from_ctxt(remove_from_ctxt(get_ctxt(s), #'interval), #'index), #'art_id)
-    def t = Box(init_start)
-    for values(acc = []) (mus in ordered):
-      def len = music_end(mus)
-      def s0 = Syntax.make(t.value)
-      def e0 = Syntax.make(t.value + len)
-      t.value := t.value + len
-      // place this music block on its own interval span, carrying the
-      // seq's voice (etc.) down onto its notes
-      let [it, ...] = embed_items(mus).map(fun (e): remove_from_id_ctxt(e, #'index))
-      def out_ctxt = merge_coordinates(carry, get_ctxt(mus), current_ctxt())
-      acc ++ [set_ctxt('at [interval $s0 $e0]: $it ; ...', out_ctxt)]
+// `inline_music_seq` (and its `music_end` helper) now live in private/lib.rhm --
+// they're generic (a seq of music blocks laid out end-to-end), not musicxml-
+// specific -- and reach us here via `"private/lib.rhm" open`, and every tonart4
+// client via `main`.
 
 // ---------------------------------------------------------------------
 // the whole musicxml -> tonart pipeline

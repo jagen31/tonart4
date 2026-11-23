@@ -7,8 +7,8 @@
 // and then realizes the result to audio.
 
 import:
-  lib("tonart4/main.rhm") open
-  lib("tonart4/musicxml.rhm") open
+  tonart4/main open
+  tonart4/musicxml open
   lib("rsound/main.rkt"):
     open
     except: play

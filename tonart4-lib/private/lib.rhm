@@ -19,9 +19,9 @@ import:
     lib("racket/base.rkt") as rkt   // inexact->exact, in the realizer
 
 export:
-  note music_rest tone tuning volume voice
-  music rewrite_in_music
-  tones note_to_tone
+  note music_rest tone midi full_midi lyric time_sig tuning volume voice channel instrument pan unison detune tempo
+  music rewrite_in_music inline_music_seq
+  tones note_to_tone note_to_midi transpose
   music_rsound rs_render
   play                       // a function (see below), unlike rsound's macro
   meta: note_freq embed_items
@@ -39,6 +39,12 @@ fun play(snd): #{play/proc}(snd)
 define_object note       // note pitch accidental octave, e.g. `note c 0 4`
 define_object music_rest // a rest (spans its interval); renders as `r` / silence
 define_object tone       // tone freq
+define_object midi       // midi note-number (0..127), e.g. `midi 60` = C4
+define_object full_midi  // full_midi num velocity channel -- an explicit MIDI msg
+define_object lyric       // one sung syllable attached to a note; both the LilyPond
+                          // and MusicXML engravers read it, so it lives here (one
+                          // object) rather than being defined twice and colliding
+define_object time_sig    // time_sig n d -- shared by both engravers, same reason
 
 meta:
   fun dedup_terms(items):
@@ -63,6 +69,14 @@ define_coordinate voice:
         ok && (ls.filter(~keep: fun (y): y == x).length() > 0)
 define_object tuning     // tuning kind (only `equal` / 12-TET for now)
 define_object volume     // volume n
+define_object instrument // instrument "supersaw" -- which synth/patch plays a voice;
+                          // read by realizers that support it (e.g. programmart's strudel)
+define_object pan        // pan 0..1 -- stereo placement; read by programmart's strudel
+define_object unison     // unison n -- stacked detuned synth voices (supersaw-style)
+define_object detune     // detune amt -- spread between those unison voices
+define_object channel    // MIDI channel n (1-16); read by the chuck MIDI realizer
+define_object tempo      // tempo bpm -- quarter notes per minute (default 120); read by
+                          // the chuck realizers, so `tempo 90` slows a whole piece
 
 // ---------------------------------------------------------------------
 // music: the standard seq-like container -- a block of items, rewritten
@@ -84,6 +98,36 @@ define_mapping_rewriter rewrite_in_music over music:
   fun (stx, m):
     def [it, ...] = rewrite_in(embed_items(m), body_of(stx))
     [set_ctxt('music: $it ; ...', get_ctxt(m))]
+
+meta:
+  // the latest end among a music block's items (how long it runs)
+  fun music_end(mus):
+    def items = embed_items(mus)
+    for values(mx = 0) (e in items):
+      def en = expr_end(e)
+      if en && en > mx | en | mx
+
+// inline_music_seq: lay a `seq` of `music` blocks out end-to-end -- each block
+// gets its own interval span (its own length), carrying the seq's coordinates
+// (e.g. `voice`) down onto the notes.
+define_mapping_rewriter inline_music_seq over seq:
+  fun (stx, s):
+    def init_start = expr_start(s) || 0
+    def ordered:
+      seq_items(s).sort(fun (a, b): (expr_single_index(a) || 0) < (expr_single_index(b) || 0))
+    // the seq's own coordinates (e.g. `voice`) to carry down onto the notes --
+    // everything but the timeline/id coords this rewriter resets
+    def carry:
+      remove_from_ctxt(remove_from_ctxt(remove_from_ctxt(get_ctxt(s), #'interval), #'index), #'art_id)
+    def t = Box(init_start)
+    for values(acc = []) (mus in ordered):
+      def len = music_end(mus)
+      def s0 = Syntax.make(t.value)
+      def e0 = Syntax.make(t.value + len)
+      t.value := t.value + len
+      let [it, ...] = embed_items(mus).map(fun (e): remove_from_id_ctxt(e, #'index))
+      def out_ctxt = merge_coordinates(carry, get_ctxt(mus), current_ctxt())
+      acc ++ [set_ctxt('at [interval $s0 $e0]: $it ; ...', out_ctxt)]
 
 // ---------------------------------------------------------------------
 // note -> frequency (compile-time)
@@ -110,6 +154,27 @@ meta:
     def o = args_of(n)[2].unwrap()
     def scale = tuning_scale(context_ref(lookup_ctxt(), #'tuning))
     scale[(pitch_semis(p) + a) mod 12] * math.expt(2.0, o - 4)
+  // note -> MIDI note-number: C4 = 60, A4 = 69 (tuning-independent)
+  fun note_midi(n):
+    def p = args_of(n)[0].unwrap()
+    def a = args_of(n)[1].unwrap()
+    def o = args_of(n)[2].unwrap()
+    12 * (o + 1) + pitch_semis(p) + a
+  // one spelling per pitch class, sharps-preferred (so Db comes back as C#)
+  fun pitch_term(pc):
+    match pc
+    | 0: 'c' | 1: 'c' | 2: 'd' | 3: 'd' | 4: 'e' | 5: 'f'
+    | 6: 'f' | 7: 'g' | 8: 'g' | 9: 'a' | 10: 'a' | ~else: 'b'
+  fun pitch_acc(pc):
+    match pc
+    | 1: 1 | 3: 1 | 6: 1 | 8: 1 | 10: 1 | ~else: 0
+  // `n` shifted by `semis` semitones as a fresh `note` term (no coordinates),
+  // round-tripped through MIDI -- so the accidental spelling is normalized
+  // (enharmonically lossy: a transposed note always comes back sharp-spelled)
+  fun note_shift(n, semis):
+    def m = note_midi(n) + semis
+    def pc = m mod 12
+    'note $(pitch_term(pc)) $(Syntax.make(pitch_acc(pc))) $(Syntax.make((m div 12) - 1))'
 
 // ---------------------------------------------------------------------
 // tones -- shorthand: `tones 440 660 880` lays out one tone per beat
@@ -138,6 +203,31 @@ define_rewriter note_to_tone:
       // the tone inherits the note's coordinates (but not its art-id)
       set_ctxt('tone $freq', remove_from_ctxt(get_ctxt(n), #'art_id))
     tones ++ [delete_exprs(notes)]
+
+// note->midi -- convert notes in scope to `midi` note-numbers.  The MIDI/chuck
+// realizer (and organ registrations) consume these, the way `note_to_tone`
+// feeds the tone realizers.
+define_rewriter note_to_midi:
+  fun (expr):
+    def notes = context_ref_within(current_ctxt(), get_ctxt(expr), #'note)
+    def midis = for List (n in notes):
+      def num = Syntax.make(note_midi(n))
+      // the midi inherits the note's coordinates (but not its art-id)
+      set_ctxt('midi $num', remove_from_ctxt(get_ctxt(n), #'art_id))
+    midis ++ [delete_exprs(notes)]
+
+// transpose <semitones> -- shift every `note` in scope by N semitones (N may be
+// negative), keeping them notes.  Re-spells via MIDI, so accidentals normalize
+// to sharps (enharmonically lossy).  Run while the music is still notes, before
+// note_to_tone / note_to_midi.
+define_rewriter transpose:
+  fun (expr):
+    def semis = args_of(expr)[0].unwrap()
+    def notes = context_ref_within(current_ctxt(), get_ctxt(expr), #'note)
+    def shifted = for List (n in notes):
+      // the shifted note inherits the original's coordinates (but not its art-id)
+      set_ctxt(note_shift(n, semis), remove_from_ctxt(get_ctxt(n), #'art_id))
+    shifted ++ [delete_exprs(notes)]
 
 // ---------------------------------------------------------------------
 // the rsound realizer: turn each tone into a windowed sound and mix them

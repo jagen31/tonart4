@@ -1,0 +1,127 @@
+#lang rhombus/and_meta
+
+// =====================================================================
+// tonart4 -- organ registrations.  Ported from tonart3's `organ/lib.rkt`
+// to the Art-4 (facade) model, in a FLAT form (no nested config braces).
+//
+// Declare the organ's MIDI map once (anywhere in scope):
+//   manual_channel I 1            // a manual's NOTE channel
+//   stop_def I flute_16 1         // a stop's control data-number, per manual
+//   piston_def gc 90              // a piston's control data-number
+//
+// Then, at a moment in the score, pull stops / fire pistons:
+//   at [interval 0 8]:
+//     piston gc                   // general cancel first (optional)
+//     stop I flute_16
+//     stop II cor_de_nuit
+//   registration_to_midi 8        // -> full_midi control msgs on channel 8
+//
+// and route a manual's notes to its channel:
+//   at [interval 0 8]: manual II
+//   manual_to_channel             // -> `channel N` from manual_channel
+//
+// `full_midi` is realized by programmart's `music_chuck` (note-on velocity ..
+// on the given channel, held for the interval), exactly like a MIDI note.
+// =====================================================================
+
+import:
+  facade open
+  tonart4/private/lib open   // full_midi, channel
+
+export:
+  stop_def piston_def manual_channel
+  stop piston manual
+  registration_to_midi manual_to_channel
+
+// config (declare the organ's MIDI map)
+define_object stop_def         // stop_def manual name data_num
+define_object piston_def       // piston_def name data_num
+define_object manual_channel   // manual_channel manual note-channel
+
+// placed in the score, at a time
+define_object stop             // stop manual name   -- pull this stop
+define_object piston           // piston name        -- fire this piston (e.g. gc)
+define_object manual           // manual name        -- route notes to this manual
+
+meta:
+  // find data_num for a two-key (manual+name) config object, or #false
+  fun lookup3(defs, k0, k1):
+    for values(found = #false) (d in defs):
+      def a = args_of(d)
+      if !found && a[0].unwrap() == k0 && a[1].unwrap() == k1 | a[2].unwrap() | found
+  // find value for a one-key config object, or #false
+  fun lookup2(defs, k0):
+    for values(found = #false) (d in defs):
+      def a = args_of(d)
+      if !found && a[0].unwrap() == k0 | a[1].unwrap() | found
+
+// registration_to_midi [CHAN] : every `stop` / `piston` in scope becomes a
+// `full_midi <data-num> 127 CHAN`, inheriting where it sat in time.  Fire a
+// `piston gc` alongside to cancel first; leave it out for an additive change.
+// CHAN is the organ's stop-control channel; it defaults to 8 if omitted.
+// This organ UN-LATCHES a stop on note-off, so a stop is engaged only while its
+// note is HELD.  Each stop is therefore held for its registration's whole span
+// (note-off at the end disengages it, handing over to the next registration).
+// A general-cancel piston is a momentary command, and it must fire BEFORE the
+// stops -- otherwise it wipes the stops set at the same instant ("immediately
+// cancelling") -- so pistons go out as a short pulse at the onset and the stops
+// start a hair later, held to the end.
+define_rewriter registration_to_midi:
+  fun (expr):
+    def as = args_of(expr)
+    def chan = if as.length() > 0 | as[0] | Syntax.make(8, head_id_of(expr))
+    def stopdefs = context_ref_all(lookup_ctxt(), #'stop_def)
+    def pistondefs = context_ref_all(lookup_ctxt(), #'piston_def)
+    def stops = context_ref_within(current_ctxt(), get_ctxt(expr), #'stop)
+    def pistons = context_ref_within(current_ctxt(), get_ctxt(expr), #'piston)
+    def PULSE = 0.02    // a piston (cancel) is momentary (~10ms at 120bpm)
+    def LEAD = 0.04     // stops start this far after the onset, so the cancel lands first
+    // pistons: a short pulse at the registration onset (fires first).  When the
+    // registration sits at an `instant` instead of an interval (e.g. fired from
+    // the REPL), emit at that instant -- note-ON only, no note-off, so the
+    // command stands.
+    def piston_msgs = for List (p in pistons):
+      def num = Syntax.make(lookup2(pistondefs, args_of(p)[0].unwrap()), head_id_of(p))
+      def coords = remove_from_ctxt(remove_from_ctxt(get_ctxt(p), #'interval), #'art_id)
+      cond
+      | expr_instant(p) && ! expr_interval(p):
+          set_ctxt('full_midi $num 127 $chan', coords)
+      | ~else:
+          def s0 = expr_start(p) || 0
+          def a = Syntax.make(s0)
+          def b = Syntax.make(s0 + PULSE)
+          set_ctxt('full_midi $num 127 $chan', coords ++ ['interval $a $b'])
+    // stops: held from just after the onset to the end of the registration's span
+    // (or, at an `instant`, note-ON only so the stop latches and stays engaged).
+    def stop_msgs = for List (s in stops):
+      def num = Syntax.make(lookup3(stopdefs, args_of(s)[0].unwrap(), args_of(s)[1].unwrap()),
+                            head_id_of(s))
+      def coords = remove_from_ctxt(remove_from_ctxt(get_ctxt(s), #'interval), #'art_id)
+      cond
+      | expr_instant(s) && ! expr_interval(s):
+          set_ctxt('full_midi $num 127 $chan', coords)
+      | ~else:
+          def s0 = expr_start(s) || 0
+          def e0 = expr_end(s) || (s0 + 1)
+          def a = Syntax.make(math.min(s0 + LEAD, e0))
+          def b = Syntax.make(e0)
+          set_ctxt('full_midi $num 127 $chan', coords ++ ['interval $a $b'])
+    piston_msgs ++ stop_msgs ++ [delete_exprs(stops ++ pistons)]
+
+// manual_to_channel : every `manual M` in scope becomes a `channel N` (from the
+// `manual_channel` config), so the notes it scopes route to that manual's channel.
+define_rewriter manual_to_channel:
+  fun (expr):
+    def mchans = context_ref_all(lookup_ctxt(), #'manual_channel)
+    def manuals = context_ref_within(current_ctxt(), get_ctxt(expr), #'manual)
+    def msgs = for List (m in manuals):
+      def name = args_of(m)[0].unwrap()
+      def ch = lookup2(mchans, name)
+      // no `manual_channel` for this name means the notes it scopes would route
+      // to `channel #false` and be dropped in silence -- fail loudly instead.
+      when ! ch
+      | syntax_meta.error("manual_to_channel: no manual `"
+                            +& to_string(name) +& "` in this organ's `manual_channel` map", m)
+      def num = Syntax.make(ch, head_id_of(m))
+      set_ctxt('channel $num', remove_from_ctxt(get_ctxt(m), #'art_id))
+    msgs ++ [delete_exprs(manuals)]

@@ -23,6 +23,31 @@
 (define (cpu-cap)
   (max 2 (min 12 (processor-count))))
 
+;; A lilypond run that outlives this is presumed wedged (a cold-font-cache race
+;; under parallelism is the usual cause) rather than just slow.
+(define lily-timeout-secs 45)
+
+;; spawn lilypond on a job spec (dir name ly ...); drain its ports in the
+;; background so a chatty run can't stall, and return its subprocess
+(define (spawn-lilypond s)
+  (define dir (car s)) (define name (cadr s)) (define ly (caddr s))
+  (define-values (sp out in err)
+    (subprocess #f #f #f (find-lilypond)
+                "--png" "-dcrop=#t" "-dresolution=200"
+                "-o" (path->string (build-path dir name))
+                (path->string ly)))
+  (close-output-port in)
+  (thread (lambda () (port->string out)))
+  (thread (lambda () (port->string err)))
+  sp)
+
+;; wait for a lilypond subprocess, but never forever: past the timeout kill it
+;; and return #f (so the caller can retry or move on) instead of deadlocking
+(define (await-lilypond sp)
+  (cond
+    [(sync/timeout lily-timeout-secs sp) #t]
+    [else (subprocess-kill sp #t) (sync sp) #f]))
+
 ;; The `.ly` references image files (dance figures, etc.) only by PATH, so a
 ;; changed figure leaves the `.ly` text identical and the byte-identical cache
 ;; would serve a stale engraving.  Prefix the source with a comment hashing the
@@ -82,26 +107,26 @@
         (call-with-output-file ly #:exists 'truncate/replace
           (lambda (o) (write-string src o))))
       (list dir name ly crop cached?)))
-  ;; run LilyPond only on the jobs that are not cache hits, in chunks of k
+  ;; run LilyPond only on the jobs that are not cache hits.
   (define todo (filter (lambda (s) (not (list-ref s 4))) specs))
-  (let loop ([rest todo])
-    (unless (null? rest)
-      (define batch (if (> (length rest) k) (take rest k) rest))
-      (define procs
-        (for/list ([s (in-list batch)])
-          (define dir (car s)) (define name (cadr s)) (define ly (caddr s))
-          ;; process* avoids a shell; drain its ports so a chatty run can't stall
-          (define-values (sp out in err)
-            (subprocess #f #f #f (find-lilypond)
-                        "--png" "-dcrop=#t" "-dresolution=200"
-                        "-o" (path->string (build-path dir name))
-                        (path->string ly)))
-          (close-output-port in)
-          (thread (lambda () (port->string out)))
-          (thread (lambda () (port->string err)))
-          sp))
-      (for ([sp (in-list procs)]) (subprocess-wait sp))
-      (loop (if (> (length rest) k) (drop rest k) '()))))
+  ;; Warm lilypond's font cache with ONE serial run first: a cold cache built
+  ;; by several concurrent lilyponds at once is what intermittently wedges a
+  ;; realize.  Then run the rest k-at-a-time, bounding every wait so a hung
+  ;; process is killed and retried serially rather than deadlocking forever.
+  (define first-failed
+    (and (pair? todo) (not (await-lilypond (spawn-lilypond (car todo)))) (car todo)))
+  (let loop ([rest (if (pair? todo) (cdr todo) '())]
+             [retry (if first-failed (list first-failed) '())])
+    (cond
+      [(null? rest)
+       (for ([s (in-list (reverse retry))]) (await-lilypond (spawn-lilypond s)))]
+      [else
+       (define batch (if (> (length rest) k) (take rest k) rest))
+       (define procs (for/list ([s (in-list batch)]) (cons (spawn-lilypond s) s)))
+       (define still
+         (for/fold ([acc retry]) ([p (in-list procs)])
+           (if (await-lilypond (car p)) acc (cons (cdr p) acc))))
+       (loop (if (> (length rest) k) (drop rest k) '()) still)]))
   ;; the cropped PNGs, in the original order (cached or freshly engraved)
   (for/list ([s (in-list specs)])
     (path->string (list-ref s 3))))

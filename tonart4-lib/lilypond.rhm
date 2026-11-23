@@ -26,7 +26,7 @@ import:
     lib("tonart4/private/engrave-par.rkt") as mpar   // parallel engraving + lilypond-exe
 
 export:
-  music_lilypond image
+  music_lilypond image lyrics perf_text
   lilypond_png lilypond_svg
   meta:
     pitch_to_lily duration_to_lily notes_to_lilypond notes_to_staves
@@ -37,6 +37,30 @@ export:
 // an `image "path"` hangs a picture above the staff at its interval start,
 // in its voice (e.g. a danceart dancer rendered to a PNG)
 define_object image
+
+// a `perf_text "…"` hangs bold performance text above the TOP staff
+// (registration names, cues, expressive directions): it attaches as a
+// `^\markup` on the note sounding at its interval start.
+define_object perf_text    // perf_text "Grand Chœur"
+
+// `lyric` (one sung syllable) now lives in private/lib.rhm so the LilyPond and
+// MusicXML engravers share one object instead of each defining a colliding copy.
+// The engraver collects the `lyric`s of a voice (in `index` order) into a
+// `\new Lyrics \lyricsto` block under that voice's named Voice -- one syllable per
+// note, in source order.  Write the string `"--"` (a hyphen between two syllables
+// of one word) or `"__"` (a melisma extender under held notes) to pass those
+// through UNQUOTED: they draw between syllables and consume no note of their own.
+
+// `lyrics "w1" "w2" …` -> an `ix__` of `lyric`s, so each word takes a fresh
+// `index` and the engraver can order them in source order
+define_rewriter lyrics:
+  fun (stx):
+    match stx
+    | 'lyrics $w ...': ['ix__: lyric $w ; ...']
+
+// `time_sig n d` -- the meter of a section's score (read by `time_sig_info`);
+// engraved as `\time n/d` and used to place barlines.  Defaults to 4/4.
+// `time_sig` now lives in private/lib.rhm (imported open), shared with MusicXML
 
 // ---------------------------------------------------------------------
 // pitch + duration -> lilypond (compile-time helpers)
@@ -154,14 +178,85 @@ meta:
     for values(acc = "") (d in durs, i in 0 ..):
       if i == 0 | chord +& d | acc +& "~ " +& chord +& d
 
-  // a list of note/rest forms -> the staff body, ordered by start, with
-  // same-start notes emitted as a single chord
-  fun notes_to_lilypond(events, bar_len = 4):
-    for values(acc = "") (s in starts_of(events), i in 0 ..):
-      def group = events.filter(~keep: fun (e): (expr_start(e) || 0) == s)
-      def notes = group.filter(~keep: is_note)
-      def tok = if notes.length() > 1 | chord_token(notes, bar_len) | note_token(group[0], bar_len)
-      if i == 0 | tok | acc +& " " +& tok
+  // rest(s) spanning `dur` quarters from `start`, split at barlines (no ties)
+  fun rest_token(dur, start, bar_len):
+    for values(acc = "") (d in duration_to_lily_bar(dur, start, bar_len), i in 0 ..):
+      if i == 0 | "r" +& d | acc +& " r" +& d
+  // note forms sharing one [start, end] are a chord; returns
+  // [start, end, [note, ...]] groups sorted by start then end
+  fun chord_groups(events):
+    def notes = events.filter(~keep: is_note)
+    def keys:
+      for values(acc = []) (n in notes):
+        def k = [expr_start(n) || 0, expr_end(n) || 0]
+        if acc.filter(~keep: fun (x): x == k).length() > 0 | acc | acc ++ [k]
+    def groups:
+      for values(acc = []) (k in keys):
+        def members = notes.filter(~keep: fun (n): (expr_start(n) || 0) == k[0] && (expr_end(n) || 0) == k[1])
+        acc ++ [[k[0], k[1], members]]
+    groups.sort(fun (a, b): a[0] < b[0] || (a[0] == b[0] && a[1] < b[1]))
+  // greedily pack non-overlapping groups into voices: a group joins the first
+  // voice whose last group ends at or before the group's start, else a new one
+  fun assign_voices(groups):
+    for values(voices = []) (g in groups):
+      def idx:
+        for values(found = #false) (v in voices, i in 0 ..):
+          cond
+          | found: found
+          | (v[v.length() - 1][1] <= g[0]): i
+          | ~else: #false
+      cond
+      | idx: (for values(acc = []) (v in voices, i in 0 ..): acc ++ [if i == idx | v ++ [g] | v])
+      | ~else: voices ++ [[g]]
+  // one voice's groups (non-overlapping, sorted) -> tokens, filling gaps in
+  // [t0, t1] with rests
+  fun voice_body(groups, bar_len, t0, t1, texts = []):
+    def result:
+      for values(st = ["", t0]) (g in groups, gi in 0 ..):
+        def acc = st[0]
+        def cursor = st[1]
+        def lead = if g[0] > cursor | rest_token(g[0] - cursor, cursor, bar_len) +& " " | ""
+        def tok0 = if g[2].length() > 1 | chord_token(g[2], bar_len) | note_token(g[2][0], bar_len)
+        // hang any performance text that sounds over this group on its note
+        def nexts = if gi + 1 < groups.length() | groups[gi + 1][0] | (t1 + 1)
+        def tok = tok0 +& texts_on(texts, g[0], nexts, gi == 0)
+        def piece = lead +& tok
+        [if acc == "" | piece | acc +& " " +& piece, g[1]]
+    def acc = result[0]
+    def cursor = result[1]
+    cond
+    | t1 > cursor && acc == "": rest_token(t1 - cursor, cursor, bar_len)
+    | t1 > cursor: acc +& " " +& rest_token(t1 - cursor, cursor, bar_len)
+    | ~else: acc
+  fun join_str(xs, sep):
+    for values(acc = "") (x in xs, i in 0 ..):
+      if i == 0 | x | acc +& sep +& x
+  fun minf(xs): for values(m = xs[0]) (x in xs): if x < m | x | m
+  fun maxf(xs): for values(m = xs[0]) (x in xs): if x > m | x | m
+
+  // a list of note/rest forms -> the staff body.  Notes sharing an interval
+  // become a chord; overlapping notes are split into parallel voices
+  // (`<< { .. } \\ { .. } >>`), each filling its own gaps with rests.
+  // `t0_in` (or #false): the COMMON start all voices share, so a voice whose
+  // first note falls later than the common start gets a leading rest (e.g. a
+  // theme offset by `interval 2 …` shows a 2-beat rest).  Defaults to this
+  // voice's own first note.
+  fun notes_to_lilypond(events, bar_len = 4, t0_in = #false, texts = []):
+    def groups = chord_groups(events)
+    cond
+    | groups.length() == 0:
+        for values(acc = "") (s in starts_of(events), i in 0 ..):
+          def g = events.filter(~keep: fun (e): (expr_start(e) || 0) == s)
+          if i == 0 | note_token(g[0], bar_len) | acc +& " " +& note_token(g[0], bar_len)
+    | ~else:
+        def t0 = if t0_in == #false | minf(events.map(fun (e): expr_start(e) || 0)) | t0_in
+        def t1 = maxf(events.map(fun (e): expr_end(e) || 0))
+        def voices = assign_voices(groups)
+        if voices.length() <= 1
+        | voice_body(voices[0], bar_len, t0, t1, texts)
+        | "<< " +& join_str((for List (v in voices, vi in 0 ..):
+                               "{ " +& voice_body(v, bar_len, t0, t1, (if vi == 0 | texts | [])) +& " }"),
+                            " \\\\ ") +& " >>"
 
   // invisible spacer skips spanning `dur` quarters, the first carrying
   // `mark` (so a markup lands exactly at the skip's start)
@@ -185,6 +280,18 @@ meta:
         def seg = skip_tokens(dur, image_markup(expr_image(im)))
         if acc == "" | seg | acc +& " " +& seg
     lead +& rest
+  // bold performance text, attached to a note: `… ^\markup { \bold "…" }`
+  fun perf_text_markup(e):
+    "^\\markup { \\bold \"" +& to_string(args_of(e)[0].unwrap()) +& "\" }"
+  // the perf_text markups that land on a note group: those whose start falls in
+  // the group's sounding window [g_start, next_start) -- or before the first
+  // note, which pin to the first group
+  fun texts_on(texts, g_start, next_start, is_first):
+    for values(acc = "") (tx in texts):
+      def ts = expr_start(tx) || 0
+      if (ts >= g_start && ts < next_start) || (is_first && ts < g_start)
+      | acc +& perf_text_markup(tx)
+      | acc
   // the voice id-path of a form (a list of symbols), or []
   fun expr_voice(e):
     def c = context_ref(get_ctxt(e), #'voice)
@@ -205,23 +312,45 @@ meta:
     for values(acc = []) (e in events):
       def v = expr_voice(e)
       if acc.filter(~keep: fun (x): x == v).length() > 0 | acc | acc ++ [v]
+  // a lilypond identifier for a voice: its dashed id-path, or `voiceN` when
+  // unvoiced, so `\new Voice = "name"` and `\lyricsto "name"` agree
+  fun voice_lily_name(v, i):
+    if v.length() > 0 | join_str(v.map(fun (s): to_string(s)), "-") | "voice" +& to_string(i)
+  // one lyric syllable as a lilypond token (`--`/`__` pass through unquoted)
+  fun lyric_token(e):
+    def w = to_string(args_of(e)[0].unwrap())
+    cond | w == "--": "--" | w == "__": "__" | ~else: "\"" +& w +& "\""
   // one `\new Staff { ... }` per voice among `events` (single staff when
-  // unvoiced), each with a register-appropriate clef
-  fun notes_to_staves(events, bar_len = 4, imgs = [], time_str = #false):
+  // unvoiced), each with a register-appropriate clef; a voice carrying
+  // `lyric`s also gets a sibling `\new Lyrics \lyricsto` block (one syllable
+  // per note, in `index` order)
+  fun notes_to_staves(events, bar_len = 4, imgs = [], time_str = #false, lyrics = [], texts = []):
     def tprefix = if time_str | "\\time " +& time_str +& " " | ""
-    for values(acc = "") (v in voices_of(events ++ imgs)):
+    // the common start across ALL voices, so an offset voice shows a leading rest
+    def gt0 = if events.length() > 0 | minf(events.map(fun (e): expr_start(e) || 0)) | 0
+    for values(acc = "") (v in voices_of(events ++ imgs), i in 0 ..):
       def vnotes = events.filter(~keep: fun (e): expr_voice(e) == v)
       def vimgs = imgs.filter(~keep: fun (e): expr_voice(e) == v)
-      def notevoice = notes_to_lilypond(vnotes, bar_len)
-      // images ride a parallel skip voice so each lands on its own beat,
-      // rather than gluing onto whatever notehead happens to be near
+      def vlyrics = lyrics.filter(~keep: fun (e): expr_voice(e) == v)
+        .sort(fun (a, b): (expr_single_index(a) || 0) < (expr_single_index(b) || 0))
+      def vname = voice_lily_name(v, i)
+      // all performance text goes on the TOP staff, attached to its notes
+      def notevoice = notes_to_lilypond(vnotes, bar_len, gt0, (if i == 0 | texts | []))
+      // a sung voice is named so `\lyricsto` can find it
+      def sung = if vlyrics.length() > 0 | "\\new Voice = \"" +& vname +& "\" { " +& notevoice +& " }" | notevoice
+      // images ride a parallel skip voice so each lands on its own beat
       def body:
         if vimgs.length() > 0
         | (block:
              def vend = for values(mx = 0) (e in vnotes): def en = expr_end(e); if en && en > mx | en | mx
-             "<< { " +& notevoice +& " } { " +& image_skip_voice(vimgs, vend) +& " } >>")
-        | notevoice
-      acc +& "    \\new Staff { \\clef " +& clef_for(vnotes) +& " " +& tprefix +& body +& " }\n"
+             "<< { " +& sung +& " } { " +& image_skip_voice(vimgs, vend) +& " } >>")
+        | sung
+      def staff = "    \\new Staff { \\clef " +& clef_for(vnotes) +& " " +& tprefix +& body +& " }\n"
+      def lyr:
+        if vlyrics.length() > 0
+        | "    \\new Lyrics \\lyricsto \"" +& vname +& "\" { " +& join_str(vlyrics.map(lyric_token), " ") +& " }\n"
+        | ""
+      acc +& staff +& lyr
   // [bar-length-in-quarters, "n/d"] for a `time_sig n d` form, or [4, #false]
   fun time_sig_info(ts):
     if ts
@@ -236,7 +365,10 @@ meta:
   fun ly_staves(ctxt):
     notes_to_staves(context_ref_all(ctxt, #'note) ++ context_ref_all(ctxt, #'music_rest),
                     bar_length(ctxt),
-                    context_ref_all(ctxt, #'image))
+                    context_ref_all(ctxt, #'image),
+                    #false,
+                    context_ref_all(ctxt, #'lyric),
+                    context_ref_all(ctxt, #'perf_text))
   fun ly_body(ctxt):
     notes_to_lilypond(context_ref_all(ctxt, #'note) ++ context_ref_all(ctxt, #'music_rest),
                       bar_length(ctxt))

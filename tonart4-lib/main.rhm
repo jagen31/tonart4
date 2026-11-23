@@ -6,6 +6,12 @@
 import:
   facade
   "private/lib.rhm"
+  "organ.rhm"
+  "harmony.rhm"
+  "registration.rhm"
 export:
   all_from(.facade)
   all_from(.lib)
+  all_from(.organ)
+  all_from(.harmony)
+  all_from(.registration)

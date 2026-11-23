@@ -4,8 +4,8 @@
 // an image needs the `lilypond` CLI; see lilypond_png / lilypond_svg.)
 
 import:
-  lib("tonart4/main.rhm") open
-  lib("tonart4/lilypond.rhm") open
+  tonart4/main open
+  tonart4/lilypond open
 
 def src = realize music_lilypond:
             at [interval 0 1]: note c 0 4     // c'4

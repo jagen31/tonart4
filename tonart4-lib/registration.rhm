@@ -1,0 +1,213 @@
+#lang rhombus/and_meta
+
+// =====================================================================
+// Bespoke organ registrations.
+//
+// A REGISTRATION owns a set of descriptive MANUALS (e.g. `theme`,
+// `accompaniment`, `pedal`).  Each ORGAN implements a registration by binding
+// those manuals to its own concrete divisions and drawing the stops.  A score
+// plays voices on the registration's manuals; swapping the organ reroutes the
+// manuals (and re-draws the stops) automatically -- the manual choice travels
+// WITH the registration, per organ, which a single global manual map could not
+// express.
+//
+//   define_organ cracow:                 // the physical instrument (its MIDI map)
+//     manual_channel I 1 ; … ; stop_def I flute_16 1 ; … ; piston_def gc 90
+//
+//   define_registration gothic_scherzo:  // a registration + its manuals
+//     theme
+//     accompaniment
+//     pedal
+//
+//   implement_registration gothic_scherzo for cracow:
+//     theme: I                           // this registration's manuals, on cracow
+//     accompaniment: II
+//     pedal: P
+//     piston gc ; stop I flute_16 ; …    // the stops it draws
+//
+// In a score:
+//   cracow
+//   at [interval 0 2]:
+//     gothic_scherzo
+//     at [voice sop]:  manual theme
+//     at [voice bass]: manual pedal
+//     …notes on [voice sop] / [voice bass]…
+//   rewrite_in_music: interpret_registration; registration_to_midi; manual_to_channel; note_to_midi
+//
+// `interpret_registration` expands each placed registration, within its span,
+// into its stops (for `registration_to_midi`) and rewrites each abstract
+// `manual theme` into the concrete `manual I` (for `manual_to_channel`).  A
+// manual the live registration doesn't route is a hard error.
+// =====================================================================
+
+// a private space carrying, per organ, each registration's implementation,
+// and per registration, its declared manuals -- resolved across modules by a
+// derived key whose scopes come from the organ / registration identifier.
+space.transform oreg:
+  space_path tonart4/oreg
+  bridge_definer bind
+  meta_namespace oreg_meta:
+    reflection space
+
+import:
+  facade open              // define_object/define_art/define_rewriter + context utils
+  tonart4/organ open       // `manual` -- the resolver emits `manual <division>`
+  meta:
+    lib("racket/base.rkt") as rb
+
+export:
+  oreg
+  organ_marker
+  define_organ
+  define_registration
+  implement_registration
+  interpret_registration
+
+// a dropped marker naming the live organ, so the resolver knows whose
+// registrations to use (define_organ drops it alongside the MIDI map)
+define_object organ_marker
+
+meta:
+  // a derived key identifier `<text>`, carrying `donor`'s lexical scopes so a
+  // binding made in the organ/registration module resolves from a score that
+  // imports it (the cross-module trick: same donor binding => same scopes)
+  fun derive(donor, text):
+    Syntax.make(rb.#{string->symbol}(text), donor)
+  // An `oreg.bind` establishes its binding in the module where the defining form
+  // is written, so the binding carries THAT module's scope; a lookup resolves it
+  // only through an identifier that also carries that scope.  A registration's
+  // implementation may be written in two places:
+  //   * in the organ's own module (how every built-in organ ships its stock
+  //     registrations) -- reachable through the organ identifier, which the score
+  //     imports (and which the dropped organ marker carries at interpret time);
+  //   * in a composition, as a bespoke registration the piece defines, implements,
+  //     and places all in one module -- reachable through the REGISTRATION
+  //     identifier, which carries that composition's scope at every site.
+  // So the implementation is bound under BOTH an organ-scoped and a
+  // registration-scoped key (distinct symbol prefixes, never colliding), and
+  // `interpret_registration` accepts whichever resolves.  The organ marker's
+  // organ identifier can't reconstruct a composition's module scope, which is why
+  // the organ-scoped key alone leaves a bespoke implementation unresolvable.
+  fun impl_sym(organ_id, reg_str, prefix):
+    prefix +& to_string(organ_id.unwrap()) +& "!" +& reg_str
+  fun impl_key(organ_id, reg_str):            // organ-scoped: built-in organ impls
+    derive(organ_id, impl_sym(organ_id, reg_str, "oimpl!"))
+  fun impl_key_by_reg(reg_id, organ_id, reg_str):  // registration-scoped: bespoke impls
+    derive(reg_id, impl_sym(organ_id, reg_str, "oimplr!"))
+  fun defaults_key(organ_id):
+    derive(organ_id, "odefault!" +& to_string(organ_id.unwrap()))
+  fun manuals_key(reg_id):
+    derive(reg_id, "omanuals!" +& to_string(reg_id.unwrap()))
+  fun oreg_ref(id):
+    syntax_meta.value(id, oreg_meta.space, fun (): #false)
+  // a `name: division` group -> [name, division], else #false (so clause bodies
+  // split into manual routes vs stop/piston groups)
+  fun manual_binding(g):
+    match g
+    | '$(nm :: Identifier): $(dv :: Identifier)': [nm, dv]
+    | ~else: #false
+  // build a manual-name -> division map from a list of groups
+  fun route_map(groups):
+    for values(mp = {}) (g in groups):
+      def mb = manual_binding(g)
+      if mb | mp ++ { mb[0].unwrap(): mb[1] } | mp
+
+// define_organ O: <manual: division …> + <MIDI-map lines>.  The `name: division`
+// lines are the organ's DEFAULT manual layout (its keyboards; a registration may
+// override any of them); the rest is the MIDI map.  O is a droppable art that
+// drops the map plus an `organ_marker O` so the resolver finds the organ.
+defn.macro 'define_organ $(o :: Identifier): $g; ...':
+  def routes = [g, ...].filter(~keep: fun (x): manual_binding(x) && #true)
+  def maplines = [g, ...].filter(~keep: fun (x): ! manual_binding(x))
+  def dkey = defaults_key(o)
+  let [ml, ...] = maplines
+  let [rt, ...] = routes
+  'define_art $o:
+     organ_marker $o
+     $ml
+     ...
+   oreg.bind $dkey: ['$rt', ...]'
+
+// define_registration R: manual; ...  -- R is a placeable object; its manuals
+// are recorded (the names a score may target, and every organ must implement).
+defn.macro 'define_registration $(r :: Identifier): $(m :: Identifier); ...':
+  def mkey = manuals_key(r)
+  'define_object $r
+   oreg.bind $mkey: ['$m', ...]'
+
+// implement_registration R for O: name: div; …; stop …; piston …  -- store the
+// clause under the (O,R) key for `interpret_registration` to splice.
+defn.macro 'implement_registration $(r :: Identifier) for $(o :: Identifier): $g; ...':
+  def ikey = impl_key(o, to_string(r.unwrap()))
+  def rkey = impl_key_by_reg(r, o, to_string(r.unwrap()))
+  'oreg.bind $ikey: ['$g', ...]
+   oreg.bind $rkey: ['$g', ...]'
+
+// interpret_registration -- put once in `rewrite_in_music:`, before
+// registration_to_midi / manual_to_channel.  For every placed registration in
+// the span being rewritten: splice its stops at the registration's coordinates,
+// and rewrite each abstract `manual <name>` sitting in that span into the
+// concrete `manual <division>` the organ's implementation routes it to.
+define_rewriter interpret_registration:
+  fun (expr):
+    // every organ dropped in scope (one per section when organs are nested).
+    def markers = context_ref_all(lookup_ctxt(), #'organ_marker)
+                    ++ context_ref_all(current_ctxt(), #'organ_marker)
+    when markers.length() == 0
+    | syntax_meta.error("interpret_registration: no organ in scope -- drop an organ (define_organ) first", expr)
+    // the organ GOVERNING a registration: the in-scope organ_marker whose section
+    // surrounds it, most specific (longest) first.  With several organs each in
+    // their own section, every registration resolves against ITS section's organ
+    // -- not just whichever organ happened to be dropped first.
+    fun organ_for(reg):
+      def around = markers.filter(~keep: fun (m): context_within(get_ctxt(reg), get_ctxt(m), lookup_ctxt()))
+      for values(best = #false) (m in around):
+        if best && get_ctxt(best).length() >= get_ctxt(m).length() | best | m
+    fun is_registration(hid):
+      hid && oreg_ref(manuals_key(hid))
+    // the registrations placed within the span being rewritten
+    fun keep_reg(e):
+      def hid = head_id_of(e)
+      is_registration(hid) && context_within(get_ctxt(e), get_ctxt(expr), lookup_ctxt())
+    def regs = current_ctxt().filter(~keep: keep_reg)
+    // each registration, within its own span: splice its stops, and rewrite the
+    // abstract manuals sitting inside that span into the concrete divisions it
+    // routes them to.  A manual belongs INSIDE a registration's span -- a global
+    // voice->manual binding is not part of this model.
+    def out:
+      for values(acc = []) (reg in regs):
+        def rid = head_id_of(reg)
+        def reg_str = to_string(rid.unwrap())
+        def marker = organ_for(reg)
+        when ! marker
+        | syntax_meta.error("interpret_registration: registration `" +& reg_str
+                              +& "` is not inside any organ's section", reg)
+        def organ_id = args_of(marker)[0]
+        // the organ's default manual layout (its keyboards); a registration overrides
+        def default_map = route_map(oreg_ref(defaults_key(organ_id)) || [])
+        // organ-scoped key finds a built-in organ's implementation; the
+        // registration-scoped key finds a bespoke one the composition implements
+        def clause = oreg_ref(impl_key(organ_id, reg_str))
+                       || oreg_ref(impl_key_by_reg(rid, organ_id, reg_str))
+        when ! clause
+        | syntax_meta.error("interpret_registration: organ `" +& to_string(organ_id.unwrap())
+                              +& "` does not implement registration `" +& to_string(rid.unwrap()) +& "`", reg)
+        // this registration's routes override the organ's default layout
+        def manual_map = default_map ++ route_map(clause)
+        def stop_groups = clause.filter(~keep: fun (g): ! manual_binding(g))
+        def base = remove_from_ctxt(get_ctxt(reg), #'art_id)
+        def stops:
+          for List (g in stop_groups):
+            set_ctxt(g, merge_coordinates(base, get_ctxt(g), current_ctxt()))
+        def manuals = context_ref_within(current_ctxt(), get_ctxt(reg), #'manual)
+        def routed:
+          for List (m in manuals):
+            def abs = args_of(m)[0].unwrap()
+            def div = manual_map.get(abs, #false)
+            when ! div
+            | syntax_meta.error("interpret_registration: unknown manual `" +& to_string(abs)
+                                  +& "` in registration `" +& to_string(rid.unwrap())
+                                  +& "` (on `" +& to_string(organ_id.unwrap()) +& "`)", m)
+            set_ctxt('manual $div', remove_from_ctxt(get_ctxt(m), #'art_id))
+        acc ++ stops ++ routed ++ [delete_exprs([reg] ++ manuals)]
+    out

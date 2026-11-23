@@ -1,0 +1,102 @@
+#lang rhombus/and_meta
+import:
+  facade open                        // seq, ix__, rhythm, apply_rhythm, ...
+  "private/lib.rhm" open             // note
+  meta:
+    lib("tonart/private/common-practice/tonality.rkt") as ton   // generate-chord, distance-above-c
+    lib("racket/base.rkt") as rkt
+export:
+  chord chords chord_to_notes_simple
+  hole rhythm_to_holes fill_holes
+
+define_object chord    // chord pitch accidental [mode ...]
+
+meta:
+  // the mode tokens of a chord's `[mode ...]` bracket, as a racket list of symbols
+  fun mode_syms(modeterm):
+    match modeterm
+    | '[$m ...]': rkt.#{list}(& [m.unwrap(), ...])
+    | ~else: rkt.#{list}()
+
+// chords [p mode...] [p acc mode...] ... -> a seq of chord objects (indexed)
+define_rewriter chords:
+  fun (stx):
+    def cs:
+      for List (a in args_of(stx)):
+        match a
+        | '[$p $r ...]':
+            def rs = [r, ...]
+            cond
+            | rs.length() > 0 && (rs[0].unwrap() is_a Int):
+                let [m, ...] = rs.drop(1)
+                'chord $p $(rs[0]) [$m ...]'
+            | ~else:
+                let [m, ...] = rs
+                'chord $p 0 [$m ...]'
+    let [c, ...] = cs
+    ['seq: ix__: $c ; ...']
+
+// chord_to_notes_simple OCTAVE : each chord -> its notes, indexed, voiced up from root
+define_mapping_rewriter chord_to_notes_simple over chord:
+  fun (stx, crd):
+    def octave = args_of(stx)[0].unwrap()
+    def a = args_of(crd)
+    def root = a[0].unwrap()
+    def acc = a[1].unwrap()
+    def pcs = ton.#{generate-chord}(root, acc, mode_syms(a[2]))
+    def cdis = ton.#{distance-above-c}(rkt.#{car}(rkt.#{car}(pcs)))
+    def id = head_id_of(crd)
+    def notes:
+      def n = rkt.#{length}(pcs)
+      for List (i in 0 .. n):
+        def pc = rkt.#{list-ref}(pcs, i)
+        def p = rkt.#{car}(pc)
+        def pa = rkt.#{car}(rkt.#{cdr}(pc))
+        def o = if ton.#{distance-above-c}(p) >= cdis | octave | octave + 1
+        def pS = Syntax.make(p, id)
+        def aS = Syntax.make(pa, id)
+        def oS = Syntax.make(o, id)
+        def iS = Syntax.make(i)
+        set_ctxt('at [index $iS]: note $pS $aS $oS', remove_from_ctxt(get_ctxt(crd), #'art_id))
+    notes
+
+define_object hole   // a timed empty slot
+
+// rhythm_to_holes : a rhythm  ->  one `hole` per duration, laid out end to end
+// from the rhythm's onset (indexed), so they can be filled.
+define_mapping_rewriter rhythm_to_holes over rhythm:
+  fun (stx, r):
+    def durs = args_of(r).map(fun (d): d.unwrap())
+    def start = expr_start(r) || 0
+    def coords = remove_from_ctxt(remove_from_ctxt(get_ctxt(r), #'interval), #'art_id)
+    def t = Box(start)
+    for List (d in durs, i in 0 ..):
+      def a = Syntax.make(t.value)
+      def b = Syntax.make(t.value + d)
+      def iS = Syntax.make(i)
+      t.value := t.value + d
+      set_ctxt('at [index $iS]: hole', coords ++ ['interval $a $b'])
+
+// fill_holes HEAD : each `hole` gets a copy of the HEAD items whose span contains
+// it, placed at the hole's own interval (so a chord spanning a bar is stamped at
+// every rhythm slot).  Holes and the source items are consumed.
+meta:
+  fun spans(e, hs, he):
+    def es = expr_start(e)
+    def ee = expr_end(e)
+    es && ee && es <= hs && ee >= he
+  fun stamp(e, a, b):
+    set_ctxt(e, remove_from_ctxt(remove_from_ctxt(get_ctxt(e), #'interval), #'art_id) ++ ['interval $a $b'])
+define_rewriter fill_holes:
+  fun (stx):
+    def head = args_of(stx)[0].unwrap()
+    def holes = context_ref_within(current_ctxt(), get_ctxt(stx), #'hole)
+    def items = context_ref_within(lookup_ctxt(), get_ctxt(stx), head)
+    def filled:
+      for values(acc = []) (h in holes):
+        def hs = expr_start(h)
+        def he = expr_end(h)
+        def a = Syntax.make(hs)
+        def b = Syntax.make(he)
+        acc ++ items.filter(~keep: fun (e): spans(e, hs, he)).map(fun (e): stamp(e, a, b))
+    filled ++ [delete_exprs(holes ++ items)]
