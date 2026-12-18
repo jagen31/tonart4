@@ -7,7 +7,8 @@
 
 import:
   tonart4/main open
-  tonart4/musicxml open
+  tonart4/rsound open
+  tonart4/private/musicxml open   // the parsed-form objects are internal
   lib("rsound/main.rkt"):
     open
     except: play

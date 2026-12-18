@@ -1,7 +1,8 @@
 #lang rhombus/and_meta
 import:
   "../main.rhm" open
-  lib("rsound/main.rkt"):        // for rs-frames; tonart4 already gives us `play`
+  "../rsound.rhm" open
+  lib("rsound/main.rkt"):        // for rs-frames; tonart4/rsound already gives us `play`
     open
     except: play
 

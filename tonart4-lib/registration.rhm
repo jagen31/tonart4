@@ -56,8 +56,6 @@ import:
     lib("racket/base.rkt") as rb
 
 export:
-  oreg
-  organ_marker
   define_organ
   define_registration
   implement_registration

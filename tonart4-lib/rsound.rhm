@@ -1,0 +1,76 @@
+#lang rhombus/and_meta
+
+// =====================================================================
+// tonart4/rsound -- realize tones as an rsound, and play it.  Kept out of
+// `tonart4` so that only programs that make sound load rsound (and with
+// it PortAudio).
+// =====================================================================
+
+import:
+  facade open
+  "private/lib.rhm" open
+  lib("rsound/main.rkt"):
+    open
+    except: play          // a top-level-only macro; shadowed below
+  lib("rsound/envelope.rkt") open
+  meta:
+    lib("racket/base.rkt") as rkt   // inexact->exact, in the realizer
+
+export:
+  music_rsound rs_render
+  play
+
+// rsound's own `play` is a macro that refuses expression context (it only
+// works at a module's top level), so it can't be called from the Rhombus
+// REPL, nor nested in another expression.  Wrap the underlying function
+// `play/proc` so `play(snd)` works everywhere.
+fun play(snd): #{play/proc}(snd)
+
+// ---------------------------------------------------------------------
+// the rsound realizer: turn each tone into a windowed sound and mix them
+// all, positioned by interval and scaled by surrounding volume.  Returns
+// runtime code that builds (and hands back) an rsound.
+//
+// Every tone becomes one `[sound, start-frame]` entry and rsound's
+// `assemble` sums them into a single buffer in one pass.  The old version
+// padded each tone with `silence` to its start and folded the lot with
+// nested `rs-overlay` -- O(n^2) in samples copied, and an n-deep syntax
+// tree that was itself slow to compile.  `assemble` is O(total samples),
+// and the emitted code is a flat list, so a whole program realizes fast.
+// ---------------------------------------------------------------------
+
+// synthesize + mix a batch of tone specs.  Each spec is
+// `[freq, gain, dur-frames, start-frame]`; every tone becomes a hann-
+// windowed sine and `assemble` sums them into one buffer in a single
+// pass.  Taking the specs as *data* keeps the realizer's emitted code
+// tiny (a flat list of numbers) no matter how many notes there are, so it
+// compiles fast; the synthesis work happens here at run time.
+fun rs_render(specs):
+  def entries = for List (s in specs):
+    PairList(#{rs-scale}(2, #{rs-mult}(#{hann-window}(s[2]), #{make-tone}(s[0], s[1], s[2]))), s[3])
+  #{rs-scale}(0.2, #{assemble}(PairList(& entries)))
+
+define_realizer music_rsound:
+  fun (ctxt):
+    def sr = 44100.0
+    // read nested: tones live inside `music` embeddings (run note_to_tone
+    // there, e.g. `rewrite_in_music: note_to_tone`), so descend to find them
+    def tones = context_ref_all_nested(ctxt, #'tone)
+    cond
+    | tones.length() == 0: '#{silence}(1)'
+    | ~else:
+        // number literals need lexical context; borrow it from a tone
+        fun lit(v): Syntax.make(v, head_id_of(tones[0]))
+        // a whole number of frames (assemble wants exact-integer offsets)
+        fun frames(x): lit(rkt.#{inexact->exact}(math.round(x)))
+        // emit one `[freq, gain, dur, start]` spec per tone -- just numbers,
+        // so the generated program is small; `rs_render` synthesizes them
+        def specs = for List (t in tones):
+          def freq = lit(args_of(t)[0].unwrap())
+          def start = expr_start(t)
+          def end = expr_end(t)
+          def vs = context_ref_surrounding(ctxt, get_ctxt(t), #'volume)
+          def vol = if vs.length() > 0 | args_of(vs[0])[0].unwrap() | 1
+          '[$freq, $(lit(vol * 0.05)), $(frames((end - start) * sr)), $(frames(start * sr))]'
+        let [spec, ...] = specs
+        'rs_render([$spec, ...])'

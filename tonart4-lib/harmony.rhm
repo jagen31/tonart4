@@ -3,10 +3,10 @@ import:
   facade open                        // seq, ix__, rhythm, apply_rhythm, ...
   "private/lib.rhm" open             // note
   meta:
-    lib("tonart/private/common-practice/tonality.rkt") as ton   // generate-chord, distance-above-c
+    lib("tonart4/private/tonality.rkt") as ton   // generate-chord, distance-above-c
     lib("racket/base.rkt") as rkt
 export:
-  chord chords chord_to_notes_simple
+  chord chords chord_to_notes
   hole rhythm_to_holes fill_holes
   key degree note_to_degree degree_to_note
 
@@ -37,8 +37,8 @@ define_rewriter chords:
     let [c, ...] = cs
     ['seq: ix__: $c ; ...']
 
-// chord_to_notes_simple OCTAVE : each chord -> its notes, indexed, voiced up from root
-define_mapping_rewriter chord_to_notes_simple over chord:
+// chord_to_notes OCTAVE : each chord -> its notes, indexed, voiced up from root
+define_mapping_rewriter chord_to_notes over chord:
   fun (stx, crd):
     def octave = args_of(stx)[0].unwrap()
     def a = args_of(crd)

@@ -1,0 +1,483 @@
+#lang rhombus/and_meta
+
+// =====================================================================
+// tonart4 -- the LilyPond realizer.
+//
+// `music_lilypond` turns the notes in scope (positioned on the interval
+// timeline) into LilyPond source; `lilypond_png` / `lilypond_svg` run the
+// `lilypond` CLI to engrave that source to an image file.
+//
+// A focused port of the compositions' lilypond realizer: single staff,
+// notes + rests, pitches and (tie-split) durations.  Interval lengths are
+// read as quarter-note beats.  Multi-voice staves, chords-as-one-token,
+// tuplets, and bar-aware splitting are not (yet) ported.
+// =====================================================================
+
+import:
+  facade open
+  "lib.rhm" open        // note (we read `note` / music_rest)
+  lib("racket/base.rkt") as rkt
+  lib("racket/system.rkt") as sys
+  lib("tonart4/private/engrave-par.rkt") as par    // lilypond-exe (runtime engrave)
+  meta:
+    lib("racket/base.rkt") as mrkt
+    lib("racket/system.rkt") as msys
+    lib("racket/file.rkt") as mfile                  // file->string (engrave cache)
+    lib("tonart4/private/engrave-par.rkt") as mpar   // parallel engraving + lilypond-exe
+
+export:
+  music_lilypond image lyrics perf_text
+  lilypond_png lilypond_svg
+  meta:
+    pitch_to_lily duration_to_lily notes_to_lilypond notes_to_staves
+    ly_document ly_document_staves expr_voice expr_image image_markup engrave engrave_cropped
+    engrave_cropped_all
+    time_sig_info
+
+// an `image "path"` hangs a picture above the staff at its interval start,
+// in its voice (e.g. a danceart dancer rendered to a PNG)
+define_object image
+
+// a `perf_text "…"` hangs bold performance text above the TOP staff
+// (registration names, cues, expressive directions): it attaches as a
+// `^\markup` on the note sounding at its interval start.
+define_object perf_text    // perf_text "Grand Chœur"
+
+// `lyric` (one sung syllable) now lives in private/lib.rhm so the LilyPond and
+// MusicXML engravers share one object instead of each defining a colliding copy.
+// The engraver collects the `lyric`s of a voice (in `index` order) into a
+// `\new Lyrics \lyricsto` block under that voice's named Voice -- one syllable per
+// note, in source order.  Write the string `"--"` (a hyphen between two syllables
+// of one word) or `"__"` (a melisma extender under held notes) to pass those
+// through UNQUOTED: they draw between syllables and consume no note of their own.
+
+// `lyrics "w1" "w2" …` -> an `ix__` of `lyric`s, so each word takes a fresh
+// `index` and the engraver can order them in source order
+define_rewriter lyrics:
+  fun (stx):
+    match stx
+    | 'lyrics $w ...': ['ix__: lyric $w ; ...']
+
+// `time_sig n d` -- the meter of a section's score (read by `time_sig_info`);
+// engraved as `\time n/d` and used to place barlines.  Defaults to 4/4.
+// `time_sig` now lives in private/lib.rhm (imported open), shared with MusicXML
+
+// ---------------------------------------------------------------------
+// pitch + duration -> lilypond (compile-time helpers)
+// ---------------------------------------------------------------------
+
+meta:
+  fun repeat_str(s, n):
+    for values(acc = "") (_ in 0 .. n): acc +& s
+  // tonart octave 4 = middle C = lilypond c'
+  fun pitch_to_lily(p, a, o):
+    def base = to_string(p)
+    def acc:
+      match a
+      | 1: "is"
+      | -1: "es"
+      | 2: "isis"
+      | -2: "eses"
+      | ~else: ""
+    def oct:
+      cond
+      | o >= 4: repeat_str("'", o - 3)
+      | o < 3: repeat_str(",", 3 - o)
+      | ~else: ""
+    base +& acc +& oct
+
+  // basic durations, in thirty-second-note units, longest first (so a note as
+  // short as a 32nd -- a 1/8-beat -- engraves, not just down to a 16th)
+  def basic_durs = [[32, "1"], [24, "2."], [16, "2"], [12, "4."],
+                    [8, "4"], [6, "8."], [4, "8"], [3, "16."], [2, "16"], [1, "32"]]
+  // a whole number of thirty-seconds -> list of lilypond duration strings
+  // (tied together when it isn't a single (dotted) value)
+  fun units_to_lily(units):
+    fun loop(remaining, acc):
+      cond
+      | remaining <= 0: acc
+      | ~else:
+          def m:
+            for values(found = #false) (d in basic_durs):
+              if !found && d[0] <= remaining | d | found
+          if m
+          | loop(remaining - m[0], acc ++ [m[1]])
+          | acc ++ ["32"]                // fallback, avoid looping
+    loop(units, [])
+  // a duration in quarter notes -> lilypond duration strings
+  fun duration_to_lily(dur): units_to_lily(math.round(dur * 8))
+  // bar-aware: split `dur` (quarters) starting at absolute `start`
+  // (quarters) so no piece crosses a barline of length `bar_len`
+  fun duration_to_lily_bar(dur, start, bar_len):
+    def bar = math.round(bar_len * 8)
+    def bar_pos = math.round(start * 8) mod bar
+    fun loop(remaining, pos, acc):
+      cond
+      | remaining <= 0: acc
+      | ~else:
+          def to_end = bar - pos
+          def chunk = if remaining < to_end | remaining | to_end
+          loop(remaining - chunk, 0, acc ++ units_to_lily(chunk))
+    loop(math.round(dur * 8), bar_pos, [])
+
+// ---------------------------------------------------------------------
+// the realizer: notes/rests in scope -> a LilyPond document (string)
+// ---------------------------------------------------------------------
+
+meta:
+  // one note/rest -> a lilypond token like `c'4` or `c'2~ c'8` or `r4`,
+  // split at barlines of length `bar_len` (quarters)
+  fun note_token(e, bar_len):
+    def start = expr_start(e) || 0
+    def dur = (expr_end(e) || 0) - start
+    def durs = duration_to_lily_bar(dur, start, bar_len)
+    def head:
+      match e
+      | 'note $p $a $o $_ ...': pitch_to_lily(p.unwrap(), a.unwrap(), o.unwrap())
+      | ~else: "r"                       // music_rest (or anything else)
+    // tie the pieces: pitch+dur1 ~ pitch+dur2 ...
+    for values(acc = "") (d in durs, i in 0 ..):
+      if i == 0 | head +& d | acc +& "~ " +& head +& d
+
+  // the "path" of an `image` form
+  fun expr_image(e):
+    match e | 'image $p': p.unwrap() | ~else: ""
+  // does `path` end with `suffix`?
+  fun ends_with(path, suffix):
+    def pl = path.length()
+    def sl = suffix.length()
+    pl >= sl && path.substring(pl - sl, pl) == suffix
+  // lilypond markup that hangs `path` above the note it is attached to;
+  // \epsfile for EPS (transparent, correct colours), \image for PNG
+  fun image_markup(path):
+    def cmd = if ends_with(path, ".eps") | "\\epsfile" | "\\image"
+    // REAL dimensions (no \\with-dimensions): the dancer line reserves each
+    // figure's actual width, so neighbours never overlap and stack up
+    "^\\markup { \\override #'(background-color . #f) \\center-align "
+      +& cmd +& " #Y #6 #\"" +& path +& "\" }"
+
+  // is `e` a note (vs a rest)?
+  fun is_note(e): match e | 'note $_ ...': #true | ~else: #false
+  // the distinct start times among `events`, in ascending order
+  fun starts_of(events):
+    def ss:
+      for values(acc = []) (e in events):
+        def s = expr_start(e) || 0
+        if acc.filter(~keep: fun (x): x == s).length() > 0 | acc | acc ++ [s]
+    ss.sort(fun (a, b): a < b)
+  // several notes sharing a start (and duration) -> one lilypond chord
+  // `<c' e' g'>4`, split at barlines and tied like a single note
+  fun chord_token(notes, bar_len):
+    def start = expr_start(notes[0]) || 0
+    def dur = (expr_end(notes[0]) || 0) - start
+    def durs = duration_to_lily_bar(dur, start, bar_len)
+    def inside:
+      for values(acc = "") (n in notes, i in 0 ..):
+        def h:
+          match n | 'note $p $a $o $_ ...': pitch_to_lily(p.unwrap(), a.unwrap(), o.unwrap()) | ~else: ""
+        if i == 0 | h | acc +& " " +& h
+    def chord = "<" +& inside +& ">"
+    for values(acc = "") (d in durs, i in 0 ..):
+      if i == 0 | chord +& d | acc +& "~ " +& chord +& d
+
+  // rest(s) spanning `dur` quarters from `start`, split at barlines (no ties)
+  fun rest_token(dur, start, bar_len, sym = "r"):
+    for values(acc = "") (d in duration_to_lily_bar(dur, start, bar_len), i in 0 ..):
+      if i == 0 | sym +& d | acc +& " " +& sym +& d
+  // note forms sharing one [start, end] are a chord; returns
+  // [start, end, [note, ...]] groups sorted by start then end
+  fun chord_groups(events):
+    def notes = events.filter(~keep: is_note)
+    def keys:
+      for values(acc = []) (n in notes):
+        def k = [expr_start(n) || 0, expr_end(n) || 0]
+        if acc.filter(~keep: fun (x): x == k).length() > 0 | acc | acc ++ [k]
+    def groups:
+      for values(acc = []) (k in keys):
+        def members = notes.filter(~keep: fun (n): (expr_start(n) || 0) == k[0] && (expr_end(n) || 0) == k[1])
+        acc ++ [[k[0], k[1], members]]
+    groups.sort(fun (a, b): a[0] < b[0] || (a[0] == b[0] && a[1] < b[1]))
+  // greedily pack non-overlapping groups into voices: a group joins the first
+  // voice whose last group ends at or before the group's start, else a new one
+  fun assign_voices(groups):
+    for values(voices = []) (g in groups):
+      def idx:
+        for values(found = #false) (v in voices, i in 0 ..):
+          cond
+          | found: found
+          | (v[v.length() - 1][1] <= g[0]): i
+          | ~else: #false
+      cond
+      | idx: (for values(acc = []) (v in voices, i in 0 ..): acc ++ [if i == idx | v ++ [g] | v])
+      | ~else: voices ++ [[g]]
+  // one voice's groups (non-overlapping, sorted) -> tokens, filling gaps in
+  // [t0, t1] with rests.  A SECONDARY voice (`secondary`: an overlap split it
+  // off the staff's main line) fills its leading / trailing gaps and any gap of
+  // 2+ beats with invisible spacers instead -- otherwise one held note anywhere
+  // litters the whole staff with a second voice's rests.  Its short gaps, where
+  // it's actually moving, keep real rests so its rhythm reads.
+  fun voice_body(groups, bar_len, t0, t1, texts = [], secondary = #false):
+    fun gap_sym(len, leading): if secondary && (leading || len >= 2) | "s" | "r"
+    def result:
+      for values(st = ["", t0]) (g in groups, gi in 0 ..):
+        def acc = st[0]
+        def cursor = st[1]
+        def gap = g[0] - cursor
+        def lead = if gap > 0 | rest_token(gap, cursor, bar_len, gap_sym(gap, gi == 0)) +& " " | ""
+        def tok0 = if g[2].length() > 1 | chord_token(g[2], bar_len) | note_token(g[2][0], bar_len)
+        // hang any performance text that sounds over this group on its note
+        def nexts = if gi + 1 < groups.length() | groups[gi + 1][0] | (t1 + 1)
+        def tok = tok0 +& texts_on(texts, g[0], nexts, gi == 0)
+        def piece = lead +& tok
+        [if acc == "" | piece | acc +& " " +& piece, g[1]]
+    def acc = result[0]
+    def cursor = result[1]
+    def tail_sym = if secondary | "s" | "r"
+    cond
+    | t1 > cursor && acc == "": rest_token(t1 - cursor, cursor, bar_len, tail_sym)
+    | t1 > cursor: acc +& " " +& rest_token(t1 - cursor, cursor, bar_len, tail_sym)
+    | ~else: acc
+  fun join_str(xs, sep):
+    for values(acc = "") (x in xs, i in 0 ..):
+      if i == 0 | x | acc +& sep +& x
+  fun minf(xs): for values(m = xs[0]) (x in xs): if x < m | x | m
+  fun maxf(xs): for values(m = xs[0]) (x in xs): if x > m | x | m
+
+  // a list of note/rest forms -> the staff body.  Notes sharing an interval
+  // become a chord; overlapping notes are split into parallel voices
+  // (`<< { .. } \\ { .. } >>`), each filling its own gaps with rests.
+  // `t0_in` (or #false): the COMMON start all voices share, so a voice whose
+  // first note falls later than the common start gets a leading rest (e.g. a
+  // theme offset by `interval 2 …` shows a 2-beat rest).  Defaults to this
+  // voice's own first note.
+  fun notes_to_lilypond(events, bar_len = 4, t0_in = #false, texts = []):
+    def groups = chord_groups(events)
+    cond
+    | groups.length() == 0:
+        for values(acc = "") (s in starts_of(events), i in 0 ..):
+          def g = events.filter(~keep: fun (e): (expr_start(e) || 0) == s)
+          if i == 0 | note_token(g[0], bar_len) | acc +& " " +& note_token(g[0], bar_len)
+    | ~else:
+        def t0 = if t0_in == #false | minf(events.map(fun (e): expr_start(e) || 0)) | t0_in
+        def t1 = maxf(events.map(fun (e): expr_end(e) || 0))
+        def voices = assign_voices(groups)
+        if voices.length() <= 1
+        | voice_body(voices[0], bar_len, t0, t1, texts)
+        | "<< " +& join_str((for List (v in voices, vi in 0 ..):
+                               "{ " +& voice_body(v, bar_len, t0, t1, (if vi == 0 | texts | []), vi > 0) +& " }"),
+                            " \\\\ ") +& " >>"
+
+  // invisible spacer skips spanning `dur` quarters, the first carrying
+  // `mark` (so a markup lands exactly at the skip's start)
+  fun skip_tokens(dur, mark):
+    for values(acc = "") (d in duration_to_lily(dur), i in 0 ..):
+      def tok = "s" +& d +& (if i == 0 | mark | "")
+      if acc == "" | tok | acc +& " " +& tok
+  // a parallel voice of skips that places each image at its exact beat:
+  // a markup-less lead-in to the first image, then one skip per image
+  // running to the next image's start (art3's "dance voice")
+  // `from`: the time the staff's music starts at, so the line stays in step
+  fun image_skip_voice(imgs, voice_end, from = 0):
+    def sorted = imgs.sort(fun (a, b): (expr_start(a) || 0) < (expr_start(b) || 0))
+    def n = sorted.length()
+    def t0 = expr_start(sorted[0]) || 0
+    def lead = if t0 > from | skip_tokens(t0 - from, "") +& " " | ""
+    def rest:
+      for values(acc = "") (im in sorted, i in 0 ..):
+        def s = expr_start(im) || 0
+        def nxt = if i + 1 < n | (expr_start(sorted[i + 1]) || 0) | voice_end
+        def dur = if nxt > s | nxt - s | 1
+        def seg = skip_tokens(dur, image_markup(expr_image(im)))
+        if acc == "" | seg | acc +& " " +& seg
+    lead +& rest
+  // bold performance text, attached to a note: `… ^\markup { \bold "…" }`
+  fun perf_text_markup(e):
+    "^\\markup { \\bold \"" +& to_string(args_of(e)[0].unwrap()) +& "\" }"
+  // the perf_text markups that land on a note group: those whose start falls in
+  // the group's sounding window [g_start, next_start) -- or before the first
+  // note, which pin to the first group
+  fun texts_on(texts, g_start, next_start, is_first):
+    for values(acc = "") (tx in texts):
+      def ts = expr_start(tx) || 0
+      if (ts >= g_start && ts < next_start) || (is_first && ts < g_start)
+      | acc +& perf_text_markup(tx)
+      | acc
+  // the voice id-path of a form (a list of symbols), or []
+  fun expr_voice(e):
+    def c = context_ref(get_ctxt(e), #'voice)
+    if c | args_of(c).map(fun (a): a.unwrap()) | []
+  // the octave of a note form, or #false
+  fun expr_octave(e):
+    match e | 'note $_ $_ $o $_ ...': o.unwrap() | ~else: #false
+  // pick a clef from the notes' average register (bass below middle C)
+  fun clef_for(events):
+    def octs = events.map(expr_octave).filter(~keep: fun (o): o)
+    cond
+    | octs.length() == 0: "treble"
+    | ~else:
+        def avg = (for values(s = 0) (o in octs): s + o) / octs.length()
+        if avg < 3.5 | "bass" | "treble"
+  // the distinct voices among `events`, in first-appearance order
+  fun voices_of(events):
+    for values(acc = []) (e in events):
+      def v = expr_voice(e)
+      if acc.filter(~keep: fun (x): x == v).length() > 0 | acc | acc ++ [v]
+  // a lilypond identifier for a voice: its dashed id-path, or `voiceN` when
+  // unvoiced, so `\new Voice = "name"` and `\lyricsto "name"` agree
+  fun voice_lily_name(v, i):
+    if v.length() > 0 | join_str(v.map(fun (s): to_string(s)), "-") | "voice" +& to_string(i)
+  // one lyric syllable as a lilypond token (`--`/`__` pass through unquoted)
+  fun lyric_token(e):
+    def w = to_string(args_of(e)[0].unwrap())
+    cond | w == "--": "--" | w == "__": "__" | ~else: "\"" +& w +& "\""
+  // one `\new Staff { ... }` per voice among `events` (single staff when
+  // unvoiced), each with a register-appropriate clef; a voice carrying
+  // `lyric`s also gets a sibling `\new Lyrics \lyricsto` block (one syllable
+  // per note, in `index` order)
+  fun notes_to_staves(events, bar_len = 4, imgs = [], time_str = #false, lyrics = [], texts = []):
+    def tprefix = if time_str | "\\time " +& time_str +& " " | ""
+    // the common start across ALL voices, so an offset voice shows a leading rest
+    def gt0 = if events.length() > 0 | minf(events.map(fun (e): expr_start(e) || 0)) | 0
+    for values(acc = "") (v in voices_of(events ++ imgs), i in 0 ..):
+      def vnotes = events.filter(~keep: fun (e): expr_voice(e) == v)
+      def vimgs = imgs.filter(~keep: fun (e): expr_voice(e) == v)
+      def vlyrics = lyrics.filter(~keep: fun (e): expr_voice(e) == v)
+        .sort(fun (a, b): (expr_single_index(a) || 0) < (expr_single_index(b) || 0))
+      def vname = voice_lily_name(v, i)
+      // all performance text goes on the TOP staff, attached to its notes
+      def notevoice = notes_to_lilypond(vnotes, bar_len, gt0, (if i == 0 | texts | []))
+      // a sung voice is named so `\lyricsto` can find it
+      def sung = if vlyrics.length() > 0 | "\\new Voice = \"" +& vname +& "\" { " +& notevoice +& " }" | notevoice
+      // images (dance figures) ride their OWN line just above the staff: a
+      // Dynamics context of skips, one markup per figure on its beat.  Each
+      // figure reserves its real width plus padding (the \\textLengthOn
+      // mechanism), so dense music spreads out to fit them instead of the
+      // figures colliding and stacking up into a tower; and being off the
+      // staff, they all sit level instead of riding up over high notes.
+      def dancers:
+        if vimgs.length() > 0
+        | (block:
+             def vend = for values(mx = 0) (e in vnotes): def en = expr_end(e); if en && en > mx | en | mx
+             // staff-affinity DOWN: hug ITS staff (below), not float between staves
+             "    \\new Dynamics \\with { \\override VerticalAxisGroup.staff-affinity = #DOWN "
+               +& "\\override TextScript.extra-spacing-width = #'(-0.75 . 0.75) "
+               +& "\\override TextScript.extra-spacing-height = #'(-inf.0 . +inf.0) } { "
+               +& image_skip_voice(vimgs, vend, gt0) +& " }\n")
+        | ""
+      def staff = dancers +& "    \\new Staff { \\clef " +& clef_for(vnotes) +& " " +& tprefix +& sung +& " }\n"
+      def lyr:
+        if vlyrics.length() > 0
+        | "    \\new Lyrics \\lyricsto \"" +& vname +& "\" { " +& join_str(vlyrics.map(lyric_token), " ") +& " }\n"
+        | ""
+      acc +& staff +& lyr
+  // [bar-length-in-quarters, "n/d"] for a `time_sig n d` form, or [4, #false]
+  fun time_sig_info(ts):
+    if ts
+    | (block:
+         def n = args_of(ts)[0].unwrap()
+         def d = args_of(ts)[1].unwrap()
+         [n * 4 / d, to_string(n) +& "/" +& to_string(d)])
+    | [4, #false]
+  // the bar length (in quarters) from a `time_sig n d` in scope, else 4
+  fun bar_length(ctxt):
+    time_sig_info(context_ref(ctxt, #'time_sig))[0]
+  fun ly_staves(ctxt):
+    notes_to_staves(context_ref_all(ctxt, #'note) ++ context_ref_all(ctxt, #'music_rest),
+                    bar_length(ctxt),
+                    context_ref_all(ctxt, #'image),
+                    #false,
+                    context_ref_all(ctxt, #'lyric),
+                    context_ref_all(ctxt, #'perf_text))
+  fun ly_body(ctxt):
+    notes_to_lilypond(context_ref_all(ctxt, #'note) ++ context_ref_all(ctxt, #'music_rest),
+                      bar_length(ctxt))
+  // a complete LilyPond document wrapping already-built staff text
+  //
+  // `Forbid_line_break_engraver` is removed: it forbids a line break wherever
+  // anything (a note OR a spacer skip) is held across the barline, and our
+  // generated parts are full of those -- off-beat pose spacers, a second
+  // voice's offset skips, hammered notes that cross the bar.  With it in, one
+  // such hold every bar meant NO legal break anywhere: the whole piece came
+  // out as a single system, scaled down to nothing.  Breaks still only fall
+  // on barlines.
+  fun ly_document_staves(staves):
+    "\\version \"2.24.0\"\n\\score {\n  <<\n" +& staves +& "  >>\n"
+      +& "  \\layout { \\context { \\Voice \\remove \"Forbid_line_break_engraver\" } }\n}\n"
+  // wrap a single staff body in a complete document
+  fun ly_document(body):
+    ly_document_staves("    \\new Staff { \\clef treble " +& body +& " }\n")
+  // true when `name`'s `.ly` on disk is byte-identical to `source` AND the
+  // engraved `out` already exists -- so lilypond need not run again.  This is
+  // the same content cache `engrave_cropped_all` uses, lifted to the single
+  // engravers so repeated compiles of an unchanged score skip lilypond (each of
+  // these runs a lilypond process SERIALLY, so an uncached re-engrave of a
+  // program's scores is the bulk of a recompile).
+  fun engrave_fresh(ly_path, out, source):
+    mrkt.#{file-exists?}(out)
+      && mrkt.#{file-exists?}(ly_path)
+      && to_string(mfile.#{file->string}(ly_path)) == source
+  fun engrave_write_ly(ly_path, source):
+    def f = mrkt.#{open-output-file}(ly_path, ~exists: #'replace)
+    mrkt.#{write-string}(source, f)
+    mrkt.#{close-output-port}(f)
+  // engrave LilyPond `source` to `dir/name.fmt` at compile time; returns
+  // that path (fmt = "png" or "svg")
+  fun engrave(source0, dir, name, fmt):
+    // fold referenced images' content into the cache key (see cache-key-source)
+    def source = mpar.#{cache-key-source}(source0)
+    def ly_path = dir +& "/" +& name +& ".ly"
+    def out = dir +& "/" +& name +& "." +& fmt
+    cond
+    | engrave_fresh(ly_path, out, source): out
+    | ~else:
+        engrave_write_ly(ly_path, source)
+        mpar.#{ensure-lilypond-path!}()
+        msys.#{system}("\"" +& mpar.#{lilypond-exe}() +& "\" --" +& fmt +& " -dresolution=200 -o "
+                         +& dir +& "/" +& name +& " " +& ly_path)
+        out
+  // like `engrave`, but with `-dcrop` so the image is trimmed tight to the
+  // music (no page whitespace) -- for placing a score inside a slide/pict.
+  // Returns the `.cropped.<fmt>` path lilypond writes.
+  fun engrave_cropped(source0, dir, name, fmt):
+    def source = mpar.#{cache-key-source}(source0)
+    def ly_path = dir +& "/" +& name +& ".ly"
+    def out = dir +& "/" +& name +& ".cropped." +& fmt
+    cond
+    | engrave_fresh(ly_path, out, source): out
+    | ~else:
+        engrave_write_ly(ly_path, source)
+        mpar.#{ensure-lilypond-path!}()
+        msys.#{system}("\"" +& mpar.#{lilypond-exe}() +& "\" --" +& fmt +& " -dcrop=#t -dresolution=200 -o "
+                         +& dir +& "/" +& name +& " " +& ly_path)
+        out
+  // engrave many cropped PNGs at once, in parallel.  `jobs` is a list of
+  // [source, dir, name]; returns their `.cropped.png` paths, in order.
+  fun engrave_cropped_all(jobs):
+    def racket_jobs = PairList(& jobs.map(fun (j): PairList(j[0], j[1], j[2])))
+    [& mpar.#{engrave-all-cropped}(racket_jobs)]
+
+define_realizer music_lilypond:
+  fun (ctxt): ly_document_staves(ly_staves(ctxt))
+
+// ---------------------------------------------------------------------
+// running lilypond (runtime)
+// ---------------------------------------------------------------------
+
+// realize `prog`-produced source to a file `name.ly` in `dir`, then run
+// lilypond to engrave it; returns the produced image path.  `fmt` is
+// "png" or "svg".
+fun lilypond_render(source, dir, name, fmt):
+  def ly_path = dir +& "/" +& name +& ".ly"
+  def out = dir +& "/" +& name
+  def f = rkt.#{open-output-file}(ly_path, ~exists: #'replace)
+  rkt.#{write-string}(source, f)
+  rkt.#{close-output-port}(f)
+  par.#{ensure-lilypond-path!}()
+  def ok = sys.#{system}("\"" +& par.#{lilypond-exe}() +& "\" --" +& fmt +& " -dresolution=200 -o "
+                           +& out +& " " +& ly_path)
+  out +& "." +& fmt
+fun lilypond_png(source, dir, name): lilypond_render(source, dir, name, "png")
+fun lilypond_svg(source, dir, name): lilypond_render(source, dir, name, "svg")
+// the lilypond source string for the notes -- convenience alias so a
+// caller can name the realizer result plainly
+fun lilypond_source(s): s

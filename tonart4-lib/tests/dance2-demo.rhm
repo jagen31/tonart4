@@ -8,6 +8,7 @@
 
 import:
   tonart4/main open
+  tonart4/rsound open
   tonart4/musicxml open
   lib("rsound/main.rkt"):
     open
