@@ -20,6 +20,7 @@ fun make_tonart_eval():
         tonart4 open
         tonart4/lilypond open
         tonart4/musicxml open
+        tonart4/strudel open
         lib("tonart4/scribblings/engrave.rkt") as eng
       fun engrave(source): eng.engrave(source)
   )

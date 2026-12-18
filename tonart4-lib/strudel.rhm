@@ -1,10 +1,11 @@
 #lang rhombus/and_meta
 
-// tonart4/strudel -- forms that shape how music becomes Strudel code.
+// tonart4/strudel -- write music as a Strudel program.
 
 import: "private/strudel.rhm"
 
 export:
+  strudel.music_strudel
   strudel.strudel
   strudel.strudel_suffix
   strudel.patch

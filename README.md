@@ -27,8 +27,9 @@ def score:
 lilypond_png(score, "/tmp", "round")
 ```
 
-It can also import MusicXML and play music through
-[rsound](https://docs.racket-lang.org/rsound/). Making images of scores
+It can also import MusicXML, play music through
+[rsound](https://docs.racket-lang.org/rsound/), and write music as a
+program for [Strudel](https://strudel.cc). Making images of scores
 requires [LilyPond](https://lilypond.org).
 
 ## Documentation

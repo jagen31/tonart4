@@ -1,38 +1,86 @@
 #lang rhombus/and_meta
 
-// the helpers that realizers use to write music as Strudel code
+// music as a Strudel program
 
 import:
   tonart4 open
   tonart4/strudel open
-  tonart4/private/strudel open
+  lib("racket/base.rkt") as rkt
+  lib("racket/string.rkt") as rstr
 
-define_realizer timecats:
-  fun (ctxt):
-    def [groups, total] = music_voice_timecats(context_ref_all(ctxt, #'music))
-    def [g, ...]:
-      for List (g in groups):
-        let [tc, ...] = g[1]
-        '[$(g[0]), $(g[2]), [$tc, ...]]'
-    '[$total, [$g, ...]]'
+// the program after its setup: definitions and the line that plays them
+fun after_setup(source):
+  [& rstr.#{string-split}(source, "\n")]
+    .filter(~keep: fun (l): !rkt.#{regexp-match?}(rkt.#{regexp}("^(setcpm|samples|$)"), l))
+    .map(fun (l): rkt.#{string->immutable-string}(rstr.#{string-trim}(l)))
+fun has(source, text):
+  rkt.#{regexp-match?}(rkt.#{regexp}(rkt.#{regexp-quote}(text)), source)
 
+// a pattern for each voice, with the markings that apply to it
 check:
-  realize timecats:
-    music:
-      instrument "sine"
-      at [voice a, interval 0 1]: note c 1 4
-      at [voice b, interval 1 2]: note d 0 3
-      at [voice b]: volume 2
-      at [voice b]: strudel_suffix ".slow(2);"
-  ~is [2, [["a", "", ["timecat([1, note(\"c#4\").s(\"sine\")], [1, silence])"]],
-           ["b", ".slow(2)",
-            ["timecat([1, silence], [1, note(\"d3\").s(\"sine\").gain(2)])"]]]]
+  after_setup(realize music_strudel:
+                instrument "sine"
+                at [voice a, interval 0 1]: note c 1 4
+                at [voice b, interval 1 2]: note d 0 3
+                at [voice b]: volume 2
+                at [voice b]: strudel_suffix ".slow(2);")
+  ~is ["const music_a = stack(",
+       "timecat([1, note(\"c#4\").s(\"sine\")], [1, silence])).slow(2);",
+       "const music_b = stack(",
+       "timecat([1, silence], [1, note(\"d3\").s(\"sine\").gain(2)])).slow(2).slow(2);",
+       "$: stack(music_a, music_b)"]
 
 // a degree plays in Strudel's own scales
 check:
-  realize timecats:
-    music:
-      key a 0 minor
-      at [voice a, interval 0 1]: degree 3 0 4
-  ~is [1, [["a", "",
-            ["timecat([1, n(2).scale(_main_key_A4_minor).s(\"square\")])"]]]]
+  after_setup(realize music_strudel:
+                key a 0 minor
+                at [voice a, interval 0 1]: degree 3 0 4)
+  ~is ["let music_key_A4_minor = \"A4:minor\";",
+       "const music_a = stack(",
+       "timecat([1, n(2).scale(music_key_A4_minor).s(\"square\")])).slow(1);",
+       "$: stack(music_a)"]
+
+// notes inside embeddings keep their place in time and their voice, and
+// follow the markings in the same embedding
+def nested:
+  realize music_strudel:
+    at [interval 0 2, voice a]:
+      music:
+        instrument "sine"
+        at [interval 0 1]: note c 0 4
+    at [interval 2 4, voice a]:
+      music:
+        at [interval 0 2]: note d 0 4
+check:
+  has(nested, "timecat([1, note(\"c4\").s(\"sine\")], [3, silence])") ~is #true
+  has(nested, "timecat([2, silence], [2, note(\"d4\").s(\"square\")])") ~is #true
+  has(nested, "$: stack(music_a)") ~is #true
+
+// tempo: one for the whole program, or several placed in time
+check:
+  has(realize music_strudel:
+        tempo 90
+        note c 0 4,
+      "setcpm(90);")
+  ~is #true
+def faster:
+  realize music_strudel:
+    at [interval 0 2]: tempo 60
+    at [interval 2 4]: tempo 120
+    at [interval 0 4]: note c 0 4
+check:
+  has(faster, "setcpm(60);") ~is #true
+  has(faster, "const music_tempo = timecat([2, cps(1)], [2, cps(2)]).slow(4).gain(0);") ~is #true
+  has(faster, "$: stack(music_voice, music_tempo)") ~is #true
+
+// raw patterns restart with the music, and play only during their intervals
+check:
+  after_setup(realize music_strudel:
+                at [interval 0 4]: note c 0 4
+                at [interval 2 4]: strudel "s(\"bd*4\")")
+    .drop(2)
+  ~is ["const music_x0 = ((s(\"bd*4\")).ribbon(-2, 4)).mask(slow(4, \"0@2 1@2\"));",
+       "$: stack(music_voice, music_x0)"]
+
+check:
+  after_setup(realize music_strudel: music_rest) ~is ["$: silence"]

@@ -5,7 +5,9 @@
     meta_label:
       rhombus open
       tonart4 open
-      tonart4/lilypond open)
+      tonart4/lilypond open
+      tonart4/rsound open
+      tonart4/strudel open)
 
 @(def ev = make_tonart_eval())
 @(def facade_doc = ModulePath 'lib("facade/scribblings/facade.scrbl")')
@@ -135,10 +137,11 @@ rhythm, and then replaces each chord with its notes:
 @section(~tag: "overview-realizing"){Scores and Sound}
 
 A program does not commit to a result. The
-@rhombusmodname(tonart4/lilypond) library realizes notes as a score, and
-@rhombusmodname(tonart4/rsound) realizes tones as a sound that Racket
-can play. The @rhombus(note_to_tone, ~at facade/af) rewriter connects
-the two, and facade's @rhombus(dump, ~at facade/af) realizer is a way to
+@rhombusmodname(tonart4/lilypond) library realizes notes as a score,
+@rhombusmodname(tonart4/strudel) realizes them as a program for the
+Strudel live-coding environment, and @rhombusmodname(tonart4/rsound)
+realizes tones as a sound that Racket can play. The @rhombus(note_to_tone, ~at facade/af) rewriter turns notes
+into tones, and facade's @rhombus(dump, ~at facade/af) realizer is a way to
 see the forms themselves:
 
 @examples(

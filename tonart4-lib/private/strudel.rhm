@@ -3,8 +3,9 @@
 // =====================================================================
 // tonart4 -- music to Strudel: notes and degrees become `timecat`s, with
 // `instrument` / `patch` / volume / pan / unison / detune / `strudel_suffix`
-// read from the surrounding `music` body.  programmart/strudel builds the
-// program page (sections, scenes, sequence) on top of this.
+// read from the surrounding `music` body.  `music_strudel` plays a whole
+// context; programmart/strudel builds the program page (sections, scenes,
+// sequence) out of the same parts.
 // =====================================================================
 
 import:
@@ -17,9 +18,10 @@ import:
 
 export:
   strudel strudel_suffix patch
+  music_strudel
   meta:
-    jstr numjs sanitize voice_id key_ref is_pitched notes_of block_len
-    music_voice_timecats music_keys music_len
+    jstr numjs sanitize voice_id notes_of
+    block_scopes music_len strudel_setup strudel_span timeline_of strudel_part
 
 // raw strudel dropped into a section's scene; emitted verbatim
 define_object strudel        // strudel "s(\"bd*4\")"
@@ -97,7 +99,7 @@ meta:
     def ks = context_ref_surrounding(inner, get_ctxt(d), #'key)
     if ks.length() > 0
     | key_str(ks[0])
-    | error(#'program_strudeler, "no `key` surrounds " +& to_string(d)
+    | error(#'strudel, "no `key` surrounds " +& to_string(d)
               +& " -- put a `key` in its music block")
   // the Strudel sound expression for a note or a degree
   fun pitch_js(n, inner, sid):
@@ -161,41 +163,39 @@ meta:
                def en = expr_end(e)
                if en && en > mx | en | mx
     if mx == 0 | 1 | mx
-  // [ [voice_str, [timecat, ...]], ... ] in first-appearance order, plus the
-  // blocks' total length -- blocks concatenate along time (offset advances)
-  fun music_voice_timecats(blocks, len = #false, sid = "_main"):
-    def total0 = for values(s = 0) (m in blocks): s + block_len(m)
-    def total = len || (if total0 == 0 | 1 | total0)
-    // fold blocks, threading the time offset in a single [offset, groups]
-    // accumulator; `groups` is the voice -> tcs pairs in appearance order
+  // a SCOPE is [forms, offset]: notes and the markings that apply to them, with
+  // where the forms' time 0 falls.  Music blocks in a row: each starts where the
+  // one before it ends.
+  fun block_scopes(blocks):
     def st:
-      for values(st = [0, []]) (m in blocks):
-        def offset = st[0]
-        def acc = st[1]
-        def inner = inner_of(m)
-        def acc2:
-          for values(acc = acc) (n in notes_of(m)):
-            def v = voice_id(n)
-            def tc = note_timecat(n, offset, total, inner, sid)
-            // group by voice AND the suffix reaching the note, so a suffix
-            // scoped to one block (e.g. a second repeat) only hits that
-            // block's notes; a voice's first group is named `v`, any later
-            // suffix variants `v_2`, `v_3`, ...  g = [name, tcs, suffix, voice]
-            def sfx = rkt.#{string->immutable-string}(note_suffix(inner, n))
-            fun same(g): rkt.#{string=?}(g[3], v) && rkt.#{string=?}(g[2], sfx)
-            if acc.filter(~keep: same).length() > 0
-            | acc.map(fun (g): if same(g) | [g[0], g[1] ++ [tc], g[2], g[3]] | g)
-            | block:
-                def k = acc.filter(~keep: fun (g): rkt.#{string=?}(g[3], v)).length()
-                def name = if k == 0 | v | v +& "_" +& to_string(k + 1)
-                acc ++ [[rkt.#{string->immutable-string}(name), [tc], sfx, v]]
-        [offset + block_len(m), acc2]
-    [st[1], total]
+      for values(st = [[], 0]) (m in blocks):
+        [st[0] ++ [[inner_of(m), st[1]]], st[1] + block_len(m)]
+    st[0]
+  // [ [name, [timecat, ...], suffix, voice], ... ] in first-appearance order, in
+  // a pattern `total` long
+  fun voice_timecats(scopes, total, sid):
+    for values(acc = []) (sc in scopes):
+      def [inner, offset] = sc
+      for values(acc = acc) (n in inner.filter(~keep: is_pitched)):
+        def v = voice_id(n)
+        def tc = note_timecat(n, offset, total, inner, sid)
+        // group by voice AND the suffix reaching the note, so a suffix
+        // scoped to one block (e.g. a second repeat) only hits that
+        // block's notes; a voice's first group is named `v`, any later
+        // suffix variants `v_2`, `v_3`, ...
+        def sfx = rkt.#{string->immutable-string}(note_suffix(inner, n))
+        fun same(g): rkt.#{string=?}(g[3], v) && rkt.#{string=?}(g[2], sfx)
+        if acc.filter(~keep: same).length() > 0
+        | acc.map(fun (g): if same(g) | [g[0], g[1] ++ [tc], g[2], g[3]] | g)
+        | block:
+            def k = acc.filter(~keep: fun (g): rkt.#{string=?}(g[3], v)).length()
+            def name = if k == 0 | v | v +& "_" +& to_string(k + 1)
+            acc ++ [[rkt.#{string->immutable-string}(name), [tc], sfx, v]]
 
-  // the distinct key strings these blocks' degrees play in, first-use order
-  fun music_keys(blocks):
-    for values(acc = []) (m in blocks):
-      def inner = inner_of(m)
+  // the distinct key strings the scopes' degrees play in, first-use order
+  fun scope_keys(scopes):
+    for values(acc = []) (sc in scopes):
+      def inner = sc[0]
       for values(acc = acc) (d in inner.filter(~keep: fun (e): head_of(e) == #'degree)):
         def k = degree_key(inner, d)
         if acc.filter(~keep: fun (x): x == k).length() > 0 | acc | acc ++ [k]
@@ -204,3 +204,117 @@ meta:
   fun music_len(blocks):
     def t0 = for values(s = 0) (m in blocks): s + block_len(m)
     if t0 == 0 | 1 | t0
+
+  // --- parts: the code for one passage ------------------------------
+  fun join_str(xs, sep):
+    for values(acc = "") (x in xs, i in 0 ..):
+      if i == 0 | x | acc +& sep +& x
+  // gate a raw strudel pattern to its interval [s, e) within a `span`-cycle
+  // section loop: mask with a one-cycle boolean (0 before the window, 1 across
+  // it, 0 after) slowed to `span`, so one weight unit is one cycle.  no
+  // interval, or a window covering the whole span, stays ungated.
+  fun gate_js(body0, s, e, span):
+    // the voices loop every `span` cycles (`.slow(span)`), but a raw pattern
+    // runs on Strudel's global cycle clock -- with a fractional span (68.75)
+    // it drifts off the beat on every pass after the first.  `ribbon` restarts
+    // it each `span` cycles, with its cycle 0 at its window start `s`.
+    def body:
+      if span > 0
+      | "(" +& body0 +& ").ribbon(" +& numjs(0 - s) +& ", " +& numjs(span) +& ")"
+      | body0
+    cond
+    | e == #false: body
+    | e <= s: body
+    | s <= 0 && e >= span: body
+    | ~else:
+        def pre = if s > 0 | ["0@" +& numjs(s)] | []
+        def mid = ["1@" +& numjs(e - s)]
+        def post = if e < span | ["0@" +& numjs(span - e)] | []
+        "(" +& body +& ").mask(slow(" +& numjs(span) +& ", "
+          +& jstr(join_str(pre ++ mid ++ post, " ")) +& "))"
+
+  // the tempos that are placed in time, sorted by start
+  fun timeline_of(tempos):
+    tempos.filter(~keep: expr_end).sort(fun (a, b): expr_start(a) < expr_start(b))
+  fun timeline_end(tl):
+    for values(mx = 0) (t in tl): if expr_end(t) > mx | expr_end(t) | mx
+  // `const <sid>_tempo = timecat(...)...` for a section, or "" with no timeline.
+  // Each tempo holds from its start until the next one starts (gaps hold the
+  // previous tempo; the clock only changes on a hap).
+  fun tempo_const(sid, tl, span):
+    if tl.length() == 0
+    | ""
+    | block:
+        def first = expr_start(tl[0])
+        def pieces:
+          for List (t in tl, i in 0 ..):
+            def st = expr_start(t)
+            def nx = if i + 1 < tl.length() | expr_start(tl[i + 1]) | span
+            "[" +& numjs(nx - st) +& ", cps(" +& numjs(args_of(t)[0].unwrap() / 60.0) +& ")]"
+        def lead = if first > 0 | ["[" +& numjs(first) +& ", silence]"] | []
+        "const " +& sid +& "_tempo = timecat(" +& join_str(lead ++ pieces, ", ")
+          +& ").slow(" +& numjs(span) +& ").gain(0);"
+
+  // how long a passage loops for: its music, stretched to cover any
+  // interval-placed raw pattern and the tempo timeline
+  fun strudel_span(music_end, raws, timeline):
+    for values(mx = music_end) (e in raws ++ timeline):
+      def en = expr_end(e)
+      if en && en > mx | en | mx
+  // tempo (one cycle is one beat) and samples, for the top of a program
+  fun strudel_setup(cpm):
+    "setcpm(" +& cpm +& ");\n\n"
+      +& "samples('github:tidalcycles/dirt-samples');\n"
+  // one passage -> [definitions, names]: its keys, a const for each voice and
+  // each raw pattern, and its tempo timeline (`<sid>_tempo`), all looping
+  // every `span` cycles; and the names of the voices and raw patterns
+  fun strudel_part(sid, scopes, raws, timeline, span):
+    def groups = voice_timecats(scopes, span, sid)
+    // one live-editable `let` per key the degrees use
+    def keys:
+      for List (k in scope_keys(scopes)):
+        "let " +& key_ref(sid, k) +& " = " +& jstr(k) +& ";"
+    def voices:
+      for List (g in groups):
+        "const " +& sid +& "_" +& g[0] +& " = stack(\n  " +& join_str(g[1], ",\n  ")
+          +& ").slow(" +& numjs(span) +& ")" +& g[2] +& ";"
+    def raw_consts:
+      for List (r in raws, i in 0 ..):
+        "const " +& sid +& "_x" +& to_string(i) +& " = "
+          +& gate_js(to_string(args_of(r)[0].unwrap()), expr_start(r) || 0, expr_end(r), span) +& ";"
+    def tempo = if timeline.length() == 0 | [] | [tempo_const(sid, timeline, span)]
+    [join_str((keys ++ voices ++ raw_consts ++ tempo).map(fun (l): l +& "\n"), ""),
+     groups.map(fun (g): sid +& "_" +& g[0])
+       ++ (for List (r in raws, i in 0 ..): sid +& "_x" +& to_string(i))]
+
+  // the scopes of a whole context: its own forms, and those inside each
+  // embedding, with the embedding's coordinates merged in
+  fun context_scopes(ctxt):
+    for values(acc = [[ctxt, 0]]) (m in ctxt):
+      fun push(e):
+        set_ctxt(e, merge_coordinates(remove_from_ctxt(get_ctxt(m), #'art_id), get_ctxt(e), ctxt))
+      if inner_of(m).length() > 0 | acc ++ context_scopes(inner_of(m).map(push)) | acc
+  fun scopes_end(scopes):
+    for values(mx = 0) (sc in scopes):
+      for values(mx = mx) (e in sc[0]):
+        def en = (is_pitched(e) || head_of(e) == #'music_rest) && expr_end(e)
+        if en && en > mx | en | mx
+
+// music_strudel: the notes, degrees and raw patterns in a context -> a Strudel
+// program (a string) that loops them
+define_realizer music_strudel:
+  fun (ctxt):
+    def scopes = context_scopes(ctxt)
+    def raws = context_ref_all_nested(ctxt, #'strudel)
+    def tempos = context_ref_all_nested(ctxt, #'tempo)
+    def timeline = timeline_of(tempos)
+    def steady = tempos.filter(~keep: fun (e): !expr_end(e)) ++ timeline
+    def cpm = if steady.length() > 0 | numjs(args_of(steady[0])[0].unwrap()) | "120"
+    def span0 = strudel_span(scopes_end(scopes), raws, timeline)
+    def span = if span0 == 0 | 1 | span0
+    def [defs, names] = strudel_part("music", scopes, raws, timeline, span)
+    def playing = names ++ (if timeline.length() > 0 | ["music_tempo"] | [])
+    strudel_setup(cpm) +& "\n" +& defs +& "\n"
+      +& (if playing.length() == 0
+          | "$: silence\n"
+          | "$: stack(" +& join_str(playing, ", ") +& ")\n")

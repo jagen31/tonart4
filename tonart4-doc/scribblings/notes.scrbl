@@ -255,7 +255,8 @@ reads the markings that make sense for it and ignores the others.
 ){
 
  A volume, where 1 is the default. Read by
- @rhombus(music_rsound, ~at facade/af).
+ @rhombus(music_rsound, ~at facade/af) and
+ @rhombus(music_strudel, ~at facade/af).
 
 }
 
@@ -275,15 +276,22 @@ reads the markings that make sense for it and ignores the others.
   art.object 'pan $position'
   art.object 'unison $count'
   art.object 'detune $amount'
+){
+
+ A tempo in quarter notes per minute; a synthesizer or sample name, as a
+ string; a stereo position from 0 to 1; and a number of voices to stack
+ and the spread between them. Read by
+ @rhombus(music_strudel, ~at facade/af).
+
+}
+
+@doc(
   art.object 'channel $number'
   art.object 'full_midi $number $velocity $channel'
 ){
 
- A tempo in quarter notes per minute; a synthesizer or sample name, as a
- string; a stereo position from 0 to 1; a number of voices to stack and
- the spread between them; a MIDI channel; and a complete MIDI message.
- These are for realizers in other libraries. The realizers that come
- with Tonart do not read them.
+ A MIDI channel and a complete MIDI message. These are for realizers in
+ other libraries. The realizers that come with Tonart do not read them.
 
 }
 
