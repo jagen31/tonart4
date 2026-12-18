@@ -1,0 +1,80 @@
+#lang rhombus/and_meta
+
+// organ stops as MIDI messages, and registrations shared between organs
+
+import:
+  tonart4 open
+  "contents.rhm" open
+
+define_art small_organ:
+  manual_channel great 1
+  manual_channel swell 2
+  stop_def great flute_8 11
+  piston_def cancel 90
+
+check:
+  contents("full_midi", realize dump:
+                          small_organ
+                          at [interval 4 8]:
+                            piston cancel
+                            stop great flute_8
+                          registration_to_midi 8)
+  ~is ["full_midi 11 127 8 @ interval 4.04 8", "full_midi 90 127 8 @ interval 4 4.02"]
+check:
+  contents("channel", realize dump:
+                        small_organ
+                        at [interval 0 4]: manual swell
+                        manual_to_channel)
+  ~is ["channel 2 @ interval 0 4"]
+
+define_organ chapel:
+  manual_channel great 1
+  manual_channel pedals 3
+  stop_def great flute_8 11
+
+define_organ cathedral:
+  manual_channel solo 4
+  manual_channel pedals 5
+  stop_def solo cornet 21
+
+define_registration hymn:
+  melody
+  bass
+
+implement_registration hymn for chapel:
+  melody: great
+  bass: pedals
+  stop great flute_8
+
+implement_registration hymn for cathedral:
+  melody: solo
+  bass: pedals
+  stop solo cornet
+
+define_art verse:
+  at [interval 0 4]:
+    hymn
+    at [voice sop]: manual melody
+    at [voice bass]: manual bass
+
+// swapping the organ changes the stops and the routing
+check:
+  contents("stop", realize dump:
+                     chapel
+                     verse
+                     interpret_registration)
+  ~is ["stop great flute_8 @ interval 0 4"]
+check:
+  contents("channel", realize dump:
+                        chapel
+                        verse
+                        interpret_registration
+                        manual_to_channel)
+  ~is ["channel 1 @ voice sop, interval 0 4", "channel 3 @ voice bass, interval 0 4"]
+check:
+  contents("channel", realize dump:
+                        cathedral
+                        verse
+                        interpret_registration
+                        manual_to_channel)
+  ~is ["channel 4 @ voice sop, interval 0 4", "channel 5 @ voice bass, interval 0 4"]

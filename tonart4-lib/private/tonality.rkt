@@ -40,7 +40,8 @@
      [(mod? 'sus) '()]
      [(or (mod? 'major) (mod? 'M)) '((3 . major))]
      [(or (mod? 'minor) (mod? 'm) (mod? 'diminished) (mod? 'dim)) '((3 . minor))]
-     [else (error 'get-guide-tones "no third provided!")])
+     [else (error 'chord "expected one of major, minor, diminished, or sus among the qualities\n  qualities: ~a"
+                  modifiers)])
    (cond
      [(mod? 7) '((7 . minor))]
      [(mod? '(M 7)) '((7 . major))]
@@ -51,7 +52,9 @@
 (define (generate-chord pitch accidental modifiers)
   (define all
     (sort (append `((1 . perfect)
-                    (5 . ,(if (member 'diminished modifiers) 'diminished 'perfect)))
+                    (5 . ,(if (or (member 'diminished modifiers) (member 'dim modifiers))
+                             'diminished
+                             'perfect)))
                   (guide-tones modifiers))
           < #:key car))
   (for/list ([t (in-list all)])

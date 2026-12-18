@@ -1,0 +1,29 @@
+#lang rhombus/and_meta
+
+// tones as an rsound; nothing here plays it
+
+import:
+  tonart4 open
+  tonart4/rsound open
+  tonart4/musicxml open
+  lib("rsound/main.rkt"):
+    expose: #{rs-frames}
+
+// intervals are in seconds, at 44100 frames per second
+check:
+  #{rs-frames}(realize music_rsound: tones 440 660 880) ~is 132300
+check:
+  #{rs-frames}(realize music_rsound:
+                 at [interval 0 1]: volume 8
+                 at [interval 0 1]: note c 0 4
+                 at [interval 1 2.5]: note e 0 4
+                 note_to_tone)
+  ~is 110250
+
+// tones inside a `music` sound, too
+check:
+  #{rs-frames}(realize music_rsound:
+                 load_musicxml "sample.musicxml" [melody]
+                 musicxml_to_tonart
+                 rewrite_in_music: note_to_tone)
+  ~is 352800

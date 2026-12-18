@@ -8,9 +8,6 @@
 // art forms and the rewriter chain that turns parsed musicxml note/rest
 // forms into tonart `note`s laid out on the interval timeline inside a
 // `music`.
-//
-// This first cut handles monophonic music (one note per beat-position);
-// chords (note groups) and directions (lyrics/text) are not yet ported.
 // =====================================================================
 
 import:
@@ -430,7 +427,7 @@ define_rewriter musicxml_to_tonart:
 // load_musicxml "file" [voice ...]  -- read a MusicXML file and produce
 // the parsed art forms (one `voice_at` per part, in file order, zipped
 // with the given voice names).  Pair with `musicxml_to_tonart` to get
-// tonart notes.  Monophonic; ties/chords/directions not yet handled.
+// tonart notes.
 // ---------------------------------------------------------------------
 
 meta:

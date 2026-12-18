@@ -1,0 +1,38 @@
+#lang rhombus/and_meta
+
+// the helpers that realizers use to write music as Strudel code
+
+import:
+  tonart4 open
+  tonart4/strudel open
+  tonart4/private/strudel open
+
+define_realizer timecats:
+  fun (ctxt):
+    def [groups, total] = music_voice_timecats(context_ref_all(ctxt, #'music))
+    def [g, ...]:
+      for List (g in groups):
+        let [tc, ...] = g[1]
+        '[$(g[0]), $(g[2]), [$tc, ...]]'
+    '[$total, [$g, ...]]'
+
+check:
+  realize timecats:
+    music:
+      instrument "sine"
+      at [voice a, interval 0 1]: note c 1 4
+      at [voice b, interval 1 2]: note d 0 3
+      at [voice b]: volume 2
+      at [voice b]: strudel_suffix ".slow(2);"
+  ~is [2, [["a", "", ["timecat([1, note(\"c#4\").s(\"sine\")], [1, silence])"]],
+           ["b", ".slow(2)",
+            ["timecat([1, silence], [1, note(\"d3\").s(\"sine\").gain(2)])"]]]]
+
+// a degree plays in Strudel's own scales
+check:
+  realize timecats:
+    music:
+      key a 0 minor
+      at [voice a, interval 0 1]: degree 3 0 4
+  ~is [1, [["a", "",
+            ["timecat([1, n(2).scale(_main_key_A4_minor).s(\"square\")])"]]]]

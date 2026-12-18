@@ -1,7 +1,17 @@
 #lang info
+
 (define collection "tonart4")
-(define version "0.0.1")
-(define deps '("base" "rhombus-lib" "facade-lib" "rsound"))
+
+(define version "0.1")
+
+(define deps
+  '("base"
+    "facade-lib"
+    "rhombus-lib"
+    "rsound"
+    "shrubbery-lib"))
 (define build-deps '())
-(define pkg-desc "Tonart 4 -- music for facade (Art 4), in Rhombus")
-(define license '(MIT))
+
+(define pkg-desc "implementation (no documentation) part of \"tonart4\" -- music for facade, in Rhombus")
+
+(define license 'MIT)

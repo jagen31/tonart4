@@ -1,0 +1,26 @@
+#lang rhombus/static
+
+import:
+  rhombus/scribble/manual:
+    expose:
+      make_rhombus_eval
+      examples
+
+export:
+  make_tonart_eval
+
+// an evaluator with the parts of tonart4 that the manual's examples use, and
+// `engrave`, which shows LilyPond source as a picture
+fun make_tonart_eval():
+  def ev = make_rhombus_eval(~lang: #'#{rhombus/and_meta})
+  @examples(
+    ~eval: ev
+    ~hidden:
+      import:
+        tonart4 open
+        tonart4/lilypond open
+        tonart4/musicxml open
+        lib("tonart4/scribblings/engrave.rkt") as eng
+      fun engrave(source): eng.engrave(source)
+  )
+  ev

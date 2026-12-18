@@ -1,0 +1,68 @@
+#lang rhombus/and_meta
+
+// reading MusicXML
+
+import:
+  tonart4 open
+  tonart4/musicxml open
+  "contents.rhm" open
+
+// a chord, then a note, then a second measure
+check:
+  contents("note", realize dump:
+                     load_musicxml "sample.musicxml" [melody]
+                     musicxml_to_tonart)
+  ~is ["note c 0 4 @ index 0, voice melody, interval 0 2",
+       "note c 0 5 @ index 1, voice melody, interval 4 8",
+       "note e 0 4 @ index 0, voice melody, interval 0 2",
+       "note g 0 4 @ index 0, voice melody, interval 2 4"]
+
+// lyrics arrive as directions
+check:
+  contents("lyric", realize dump:
+                      load_musicxml "sample.musicxml" [melody]
+                      musicxml_to_tonart
+                      interpret_directions)
+  ~is ["lyric \"do\" @ index 0, voice melody, instant 0",
+       "lyric \"do\" @ index 1, voice melody, instant 4",
+       "lyric \"sol\" @ index 0, voice melody, instant 2"]
+
+// a tied chord becomes one long note per pitch
+check:
+  contents("note", realize dump:
+                     load_musicxml "tied-chord.musicxml" [keys]
+                     musicxml_to_tonart)
+  ~is ["note c 0 4 @ index 0, voice keys, interval 0 8",
+       "note e 0 4 @ index 0, voice keys, interval 0 8",
+       "note g 0 4 @ index 0, voice keys, interval 0 8"]
+
+// a direction that is not tonart is left alone
+check:
+  contents("direction", realize dump:
+                          at [instant 0]: direction "Allegro"
+                          interpret_directions)
+  ~is ["direction \"Allegro\" @ instant 0"]
+
+// `set` holds a form until the next `reset`, or to the end
+check:
+  contents("name", realize dump:
+                     at [interval 0 8]: note c 0 4
+                     at [instant 0]: direction "(set (name theme))"
+                     at [instant 4]: reset
+                     at [instant 6]: set: name coda
+                     interpret_directions
+                     do_set)
+  ~is ["name coda @ interval 6 8", "name theme @ interval 0 4"]
+
+// a four-part score, with ties across barlines and a staff-text direction
+def dance:
+  realize dump:
+    load_musicxml "dance2.musicxml" [flute1, flute2, flute3, flute4]
+    musicxml_to_tonart
+    interpret_directions
+    do_set
+check:
+  contents("note", dance).length() ~is 101
+  contents("direction", dance) ~is []
+  contents("set", dance) ~is []
+  contents("name", dance).length() ~is 1

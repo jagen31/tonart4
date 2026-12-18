@@ -1,0 +1,78 @@
+#lang rhombus/and_meta
+
+// music as LilyPond source; nothing here runs LilyPond
+
+import:
+  tonart4 open
+  tonart4/lilypond open
+  tonart4/musicxml open
+  lib("racket/base.rkt") as rkt
+
+// whether the source contains the given text
+fun has(source, text):
+  rkt.#{regexp-match?}(rkt.#{regexp}(rkt.#{regexp-quote}(text)), source)
+
+check:
+  has(realize music_lilypond:
+        at [interval 0 1]: note c 0 4
+        at [interval 1 2]: note f 1 5
+        at [interval 2 4]: note b -1 3,
+      "{ \\clef treble c'4 fis''4 bes2 }")
+  ~is #true
+
+// gaps are rests, and notes are split and tied at barlines
+check:
+  has(realize music_lilypond:
+        at [interval 0 1]: note c 0 4
+        at [interval 3 5]: note d 0 4,
+      "c'4 r2 d'4~ d'4")
+  ~is #true
+
+// notes that share an interval are a chord; other overlaps are separate lines
+check:
+  has(realize music_lilypond:
+        at [interval 0 2]: note c 0 4
+        at [interval 0 2]: note e 0 4,
+      "<c' e'>2")
+  ~is #true
+check:
+  has(realize music_lilypond:
+        at [interval 0 4]: note c 0 4
+        at [interval 0 2]: note e 0 4
+        at [interval 2 4]: note f 0 4,
+      "<< { e'2 f'2 } \\\\ { c'1 } >>")
+  ~is #true
+
+// a staff for each voice, with a clef for its register
+def duet:
+  realize music_lilypond:
+    time_sig 3 4
+    at [voice sop]:
+      at [interval 0 3]: note c 0 5
+      lyrics "Ah"
+    at [voice bass]:
+      at [interval 0 3]: note c 0 3
+check:
+  has(duet, "\\clef treble \\time 3/4 \\new Voice = \"sop\" { c''2. }") ~is #true
+  has(duet, "\\new Lyrics \\lyricsto \"sop\" { \"Ah\" }") ~is #true
+  has(duet, "\\clef bass \\time 3/4 c2.") ~is #true
+
+check:
+  has(realize music_lilypond:
+        at [interval 0 1]:
+          note c 0 4
+          perf_text "Solo",
+      "c'4^\\markup { \\bold \"Solo\" }")
+  ~is #true
+
+// an imported score, whose notes are inside a `music`, with its meter and
+// its lyrics in order
+def sample:
+  realize music_lilypond:
+    load_musicxml "sample.musicxml" [melody]
+    musicxml_to_tonart
+    interpret_directions
+check:
+  has(sample, "\\time 4/4") ~is #true
+  has(sample, "<c' e'>2 g'2 c''1") ~is #true
+  has(sample, "{ \"do\" \"sol\" \"do\" }") ~is #true

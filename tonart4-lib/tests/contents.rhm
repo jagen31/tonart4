@@ -1,0 +1,19 @@
+#lang rhombus/and_meta
+
+// for the tests in this directory: the lines of a `dump` that show forms
+// with a given head, sorted, without indentation
+
+import:
+  lib("racket/base.rkt") as rkt
+  lib("racket/string.rkt") as rstr
+
+export:
+  contents
+
+fun contents(head :: String, dumped) :: List:
+  def lines:
+    for List (l in [& rkt.#{regexp-split}(rkt.#{regexp}("\n"), dumped)]):
+      rkt.#{string->immutable-string}(rstr.#{string-normalize-spaces}(l))
+  lines
+    .filter(~keep: fun (l): l == head || rstr.#{string-prefix?}(l, head +& " "))
+    .sort(fun (a, b): rkt.#{string<?}(a, b))

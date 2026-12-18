@@ -1,0 +1,85 @@
+#lang rhombus/and_meta
+
+// chords, rhythmic placeholders, keys, and scale degrees
+
+import:
+  tonart4 open
+  "contents.rhm" open
+
+check:
+  contents("chord", realize dump:
+                      chords [c major] [b -1 m])
+  ~is ["chord b -1 [m] @ index 1", "chord c 0 [major] @ index 0"]
+
+// voiced upward from the root
+check:
+  contents("note", realize dump:
+                     chord g 0 [M]
+                     chord_to_notes 3)
+  ~is ["note b 0 3 @ index 1", "note d 0 4 @ index 2", "note g 0 3 @ index 0"]
+
+// qualities: a diminished fifth, sevenths, and a suspension
+check:
+  contents("note", realize dump:
+                     chord b 0 [dim]
+                     chord_to_notes 3)
+  ~is ["note b 0 3 @ index 0", "note d 0 4 @ index 1", "note f 0 4 @ index 2"]
+check:
+  contents("note", realize dump:
+                     chord c 0 [m 7]
+                     chord_to_notes 4)
+  ~is ["note b -1 4 @ index 3", "note c 0 4 @ index 0",
+       "note e -1 4 @ index 1", "note g 0 4 @ index 2"]
+check:
+  contents("note", realize dump:
+                     chord c 0 [M (M 7)]
+                     chord_to_notes 4)
+  ~is ["note b 0 4 @ index 3", "note c 0 4 @ index 0",
+       "note e 0 4 @ index 1", "note g 0 4 @ index 2"]
+check:
+  contents("note", realize dump:
+                     chord c 0 [sus 4]
+                     chord_to_notes 4)
+  ~is ["note c 0 4 @ index 0", "note f 0 4 @ index 1", "note g 0 4 @ index 2"]
+
+// a chord stamped on each slot of a rhythm
+check:
+  contents("chord", realize dump:
+                      at [interval 0 4]: chord c 0 [M]
+                      at [interval 0 4]: rhythm 1 3
+                      rhythm_to_holes
+                      fill_holes chord)
+  ~is ["chord c 0 [M] @ interval 0 1", "chord c 0 [M] @ interval 1 4"]
+
+// degrees count up from the tonic's octave
+check:
+  contents("note", realize dump:
+                     key a 0 minor
+                     at [interval 0 1]: degree 1 0 4
+                     at [interval 1 2]: degree 3 0 4
+                     at [interval 2 3]: degree 7 1 3
+                     degree_to_note)
+  ~is ["note a 0 4 @ interval 0 1", "note c 0 5 @ interval 1 2", "note g 1 4 @ interval 2 3"]
+
+// and the conversion is lossless, accidentals included
+check:
+  contents("note", realize dump:
+                     key e -1 major
+                     at [interval 0 1]: note e -1 4
+                     at [interval 1 2]: note f 1 4
+                     at [interval 2 3]: note d 0 4
+                     at [interval 3 4]: note c -1 5
+                     note_to_degree
+                     degree_to_note)
+  ~is ["note c -1 5 @ interval 3 4", "note d 0 4 @ interval 2 3",
+       "note e -1 4 @ interval 0 1", "note f 1 4 @ interval 1 2"]
+
+// each item uses the key that surrounds it
+check:
+  contents("degree", realize dump:
+                       at [interval 0 1]: key c 0 major
+                       at [interval 1 2]: key g 0 major
+                       at [interval 0 1]: note g 0 4
+                       at [interval 1 2]: note g 0 4
+                       note_to_degree)
+  ~is ["degree 1 0 4 @ interval 1 2", "degree 5 0 4 @ interval 0 1"]

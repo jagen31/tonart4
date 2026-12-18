@@ -1,0 +1,18 @@
+#lang rhombus/and_meta
+
+// cleaning up a recorded performance
+
+import:
+  tonart4 open
+  "contents.rhm" open
+
+// ragged quarter notes land on the grid
+check:
+  contents("note", realize dump:
+                     at [interval 0.02 0.95]: note c 0 4
+                     at [interval 1.04 1.9]: note d 0 4
+                     at [interval 1.97 2.93]: note e 0 4
+                     at [interval 3.03 3.96]: note f 0 4
+                     quantum_hammer)
+  ~is ["note c 0 4 @ interval 0.0 1.0", "note d 0 4 @ interval 1.0 2.0",
+       "note e 0 4 @ interval 2.0 3.0", "note f 0 4 @ interval 3.0 4.0"]

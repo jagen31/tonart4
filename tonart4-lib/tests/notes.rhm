@@ -1,0 +1,102 @@
+#lang rhombus/and_meta
+
+// notes, conversion to tones and MIDI, transposition, voices, and `music`
+
+import:
+  tonart4 open
+  "contents.rhm" open
+
+// middle C is MIDI 60 and A4 is 440 Hz
+check:
+  contents("midi", realize dump:
+                     at [interval 0 1]: note c 0 4
+                     at [interval 1 2]: note a 0 4
+                     at [interval 2 3]: note b -1 3
+                     note_to_midi)
+  ~is ["midi 58 @ interval 2 3", "midi 60 @ interval 0 1", "midi 69 @ interval 1 2"]
+check:
+  contents("tone", realize dump:
+                     at [interval 0 1]: note a 0 4
+                     at [interval 1 2]: note a 0 5
+                     note_to_tone)
+  ~is ["tone 440.0 @ interval 0 1", "tone 880.0 @ interval 1 2"]
+
+// the conversions consume the notes, and only those within their coordinates
+check:
+  contents("note", realize dump:
+                     at [interval 0 1]: note c 0 4
+                     at [interval 1 2]: note d 0 4
+                     at [interval 1 2]: note_to_midi)
+  ~is ["note c 0 4 @ interval 0 1"]
+
+check:
+  contents("tone", realize dump: tones 440 660)
+  ~is ["tone 440 @ interval 0 1, index 0", "tone 660 @ interval 1 2, index 1"]
+
+// transposition crosses octaves and spells with sharps
+check:
+  contents("note", realize dump:
+                     at [interval 0 1]: note b 0 4
+                     at [interval 1 2]: note c 0 4
+                     transpose 2)
+  ~is ["note c 1 5 @ interval 0 1", "note d 0 4 @ interval 1 2"]
+check:
+  contents("note", realize dump:
+                     note c 0 4
+                     transpose -1)
+  ~is ["note b 0 3"]
+
+// nested voices union
+check:
+  contents("note", realize dump:
+                     at [voice a]:
+                       at [voice b]: note c 0 4)
+  ~is ["note c 0 4 @ voice a b"]
+
+// a voice selects the forms in it
+check:
+  contents("note", realize dump:
+                     at [voice a]: note c 0 4
+                     at [voice b]: note c 0 4
+                     at [voice b]: transpose 2)
+  ~is ["note c 0 4 @ voice a", "note d 0 4 @ voice b"]
+
+// `music` holds its notes in a context of its own
+check:
+  contents("note", realize dump:
+                     music:
+                       note c 0 4
+                     transpose 2)
+  ~is ["note c 0 4"]
+check:
+  contents("note", realize dump:
+                     music:
+                       note c 0 4
+                     rewrite_in_music: transpose 2)
+  ~is ["note d 0 4"]
+
+// a sequence of musics goes end to end
+check:
+  contents("note", realize dump:
+                     at [voice a]:
+                       seq:
+                         ix__:
+                           music:
+                             at [interval 0 1]: note c 0 4
+                             at [interval 1 3]: note d 0 4
+                           music:
+                             at [interval 0 1]: note e 0 4
+                     inline_music_seq)
+    .map(fun (l): l.substring(0, 10))
+  ~is ["note c 0 4", "note d 0 4", "note e 0 4"]
+
+// a phrase used for two voices can be changed in one of them
+define_art phrase:
+  consecutive [1, note c 0 4] [1, note d 0 4]
+check:
+  contents("note", realize dump:
+                     at [voice a]: phrase
+                     at [voice b]: phrase
+                     at [voice b]: transpose 2)
+  ~is ["note c 0 4 @ interval 0 1, voice a", "note d 0 4 @ interval 0 1, voice b",
+       "note d 0 4 @ interval 1 2, voice a", "note e 0 4 @ interval 1 2, voice b"]

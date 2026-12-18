@@ -13,10 +13,15 @@ export:
 define_object chord    // chord pitch accidental [mode ...]
 
 meta:
-  // the mode tokens of a chord's `[mode ...]` bracket, as a racket list of symbols
+  // the mode tokens of a chord's `[mode ...]` bracket, as a racket list of
+  // symbols, numbers, and (for a parenthesized mode, like `(M 7)`) lists
+  fun mode_sym(m):
+    match m
+    | '($t ...)': rkt.#{list}(& [t.unwrap(), ...])
+    | ~else: m.unwrap()
   fun mode_syms(modeterm):
     match modeterm
-    | '[$m ...]': rkt.#{list}(& [m.unwrap(), ...])
+    | '[$m ...]': rkt.#{list}(& [m, ...].map(mode_sym))
     | ~else: rkt.#{list}()
 
 // chords [p mode...] [p acc mode...] ... -> a seq of chord objects (indexed)

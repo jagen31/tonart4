@@ -7,10 +7,9 @@
 // timeline) into LilyPond source; `lilypond_png` / `lilypond_svg` run the
 // `lilypond` CLI to engrave that source to an image file.
 //
-// A focused port of the compositions' lilypond realizer: single staff,
-// notes + rests, pitches and (tie-split) durations.  Interval lengths are
-// read as quarter-note beats.  Multi-voice staves, chords-as-one-token,
-// tuplets, and bar-aware splitting are not (yet) ported.
+// One staff per `voice`, with chords, overlapping lines, rests, and durations
+// split and tied at barlines.  Interval lengths are quarter-note beats.
+// Tuplets and key signatures are not supported.
 // =====================================================================
 
 import:
@@ -330,6 +329,12 @@ meta:
   fun lyric_token(e):
     def w = to_string(args_of(e)[0].unwrap())
     cond | w == "--": "--" | w == "__": "__" | ~else: "\"" +& w +& "\""
+  // source order: by index, then by instant (an imported score's lyrics sit at
+  // instants, and share the index of their measure)
+  fun lyric_before(a, b):
+    def ai = expr_single_index(a) || 0
+    def bi = expr_single_index(b) || 0
+    ai < bi || (ai == bi && (expr_instant(a) || 0) < (expr_instant(b) || 0))
   // one `\new Staff { ... }` per voice among `events` (single staff when
   // unvoiced), each with a register-appropriate clef; a voice carrying
   // `lyric`s also gets a sibling `\new Lyrics \lyricsto` block (one syllable
@@ -342,7 +347,7 @@ meta:
       def vnotes = events.filter(~keep: fun (e): expr_voice(e) == v)
       def vimgs = imgs.filter(~keep: fun (e): expr_voice(e) == v)
       def vlyrics = lyrics.filter(~keep: fun (e): expr_voice(e) == v)
-        .sort(fun (a, b): (expr_single_index(a) || 0) < (expr_single_index(b) || 0))
+        .sort(lyric_before)
       def vname = voice_lily_name(v, i)
       // all performance text goes on the TOP staff, attached to its notes
       def notevoice = notes_to_lilypond(vnotes, bar_len, gt0, (if i == 0 | texts | []))
@@ -378,19 +383,14 @@ meta:
          def d = args_of(ts)[1].unwrap()
          [n * 4 / d, to_string(n) +& "/" +& to_string(d)])
     | [4, #false]
-  // the bar length (in quarters) from a `time_sig n d` in scope, else 4
-  fun bar_length(ctxt):
-    time_sig_info(context_ref(ctxt, #'time_sig))[0]
+  // everything is looked up nested: an imported score holds its notes in a
+  // `music`.  The first `time_sig` sets the meter of the whole score.
   fun ly_staves(ctxt):
-    notes_to_staves(context_ref_all(ctxt, #'note) ++ context_ref_all(ctxt, #'music_rest),
-                    bar_length(ctxt),
-                    context_ref_all(ctxt, #'image),
-                    #false,
-                    context_ref_all(ctxt, #'lyric),
-                    context_ref_all(ctxt, #'perf_text))
-  fun ly_body(ctxt):
-    notes_to_lilypond(context_ref_all(ctxt, #'note) ++ context_ref_all(ctxt, #'music_rest),
-                      bar_length(ctxt))
+    fun all(name): context_ref_all_nested(ctxt, name)
+    def sigs = all(#'time_sig)
+    def [bar_len, time_str] = time_sig_info(if sigs.length() > 0 | sigs[0] | #false)
+    notes_to_staves(all(#'note) ++ all(#'music_rest), bar_len, all(#'image),
+                    time_str, all(#'lyric), all(#'perf_text))
   // a complete LilyPond document wrapping already-built staff text
   //
   // `Forbid_line_break_engraver` is removed: it forbids a line break wherever
@@ -478,6 +478,3 @@ fun lilypond_render(source, dir, name, fmt):
   out +& "." +& fmt
 fun lilypond_png(source, dir, name): lilypond_render(source, dir, name, "png")
 fun lilypond_svg(source, dir, name): lilypond_render(source, dir, name, "svg")
-// the lilypond source string for the notes -- convenience alias so a
-// caller can name the realizer result plainly
-fun lilypond_source(s): s
