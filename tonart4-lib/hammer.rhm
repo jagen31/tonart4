@@ -1,0 +1,117 @@
+#lang rhombus/and_meta
+
+// quantum_hammer -- hammer a played (recorded) take into readable, playable
+// notation.  Drop it in after the notes it should fix, e.g. at the end of the
+// `music:` block that holds a recording:
+//
+//   music:
+//     at [voice melody]: one
+//     at [voice bass]: two
+//     quantum_hammer
+//
+// Hammer the PARTS OF ONE PERFORMANCE TOGETHER (as above): it finds the beat
+// the player actually played across everything in scope and warps it onto the
+// grid, so parts recorded over one another stay together.  Hammering them one
+// at a time gives each its own warp, and they can drift apart.
+//
+// What it does (details in private/hammer.rkt): beat-tracks the take (so a
+// half-beat offset or a 16th slip against the metronome disappears), picks the
+// coarsest sensible grid per beat, turns ragged / rolled chords into real
+// chords, writes stabs and legato as plain note values, clips overlaps, and
+// respells pitches per chord (F#-B-D#, not Gb-B-Eb).
+//
+// Notes in scope are rewritten; the recorder's `music_rest` fillers are
+// dropped (engravers fill gaps themselves) except that the take keeps its
+// overall length; anything else timed in scope (poses, lyrics, ...) is moved by
+// the same warp so it stays aligned.  Embeddings in scope are left alone --
+// put the hammer inside the `music:` that holds the notes.
+
+import:
+  facade open
+  "private/lib.rhm" open
+  meta:
+    lib("tonart4/private/hammer.rkt") as hm
+    lib("racket/base.rkt") as rkt
+
+export:
+  quantum_hammer
+
+meta:
+  fun letter_semis(l):
+    match l
+    | #'c: 0 | #'d: 2 | #'e: 4 | #'f: 5 | #'g: 7 | #'a: 9 | #'b: 11
+    | ~else: 0
+  fun note_midi(n):
+    def a = args_of(n)
+    12 * (a[2].unwrap() + 1) + letter_semis(a[0].unwrap()) + a[1].unwrap()
+  // a form's voice as a string key ("" when unvoiced)
+  fun voice_key(e):
+    def v = context_ref(get_ctxt(e), #'voice)
+    if v
+    | for values(acc = "") (a in args_of(v)): acc +& "/" +& to_string(a.unwrap())
+    | ""
+  fun is_embedding(e):
+    def hid = head_id_of(e)
+    hid && (kind_of(hid) is_a EmbeddingKind)
+  fun q4(x): rkt.#{exact->inexact}(rkt.#{round}(x * 4) / 4)
+  // move a form's time coordinate by `warp`, snapped to a 16th
+  fun rewarp(e, warp):
+    def iv = expr_interval(e)
+    def inst = expr_instant(e)
+    cond
+    | iv:
+        def s = q4(warp(iv[0]))
+        def en0 = q4(warp(iv[1]))
+        def en = if iv[1] > iv[0] && en0 <= s | s + 0.25 | en0
+        def base = remove_from_id_ctxt(e, #'interval)
+        set_ctxt(base, get_ctxt(base) ++ ['interval $(Syntax.make(s)) $(Syntax.make(en))'])
+    | ~else:
+        def base = remove_from_id_ctxt(e, #'instant)
+        set_ctxt(base, get_ctxt(base) ++ ['instant $(Syntax.make(q4(warp(inst))))'])
+
+define_rewriter quantum_hammer:
+  fun (expr):
+    def within:
+      current_ctxt().filter(~keep: fun (e): context_within(get_ctxt(e), get_ctxt(expr), lookup_ctxt()))
+    def notes = within.filter(~keep: fun (e): head_of(e) == #'note && expr_interval(e))
+    def rests = within.filter(~keep: fun (e): head_of(e) == #'music_rest)
+    def others:
+      within.filter(~keep: fun (e):
+                             head_of(e) != #'note && head_of(e) != #'music_rest
+                               && !is_embedding(e) && (expr_interval(e) || expr_instant(e)))
+    if notes.length() == 0
+    | []
+    | block:
+        def input:
+          PairList(& (for List (n in notes, i in 0 ..):
+                        rkt.#{vector}(i, expr_start(n), expr_end(n), note_midi(n), voice_key(n))))
+        def values(results, warp) = hm.hammer(input)
+        def hammered:
+          for List (r in results):
+            def n = notes[r[0]]
+            def id = head_id_of(n)
+            def l = Syntax.make(r[3], id)
+            def a = Syntax.make(r[4], id)
+            def o = Syntax.make(r[5], id)
+            def more = match n | 'note $_ $_ $_ $m ...': [m, ...] | ~else: []
+            def base = remove_from_id_ctxt(n, #'interval)
+            def form:
+              match more
+              | [m, ...]: 'note $l $a $o $m ...'
+            set_ctxt(form, get_ctxt(base) ++ ['interval $(Syntax.make(r[1])) $(Syntax.make(r[2]))'])
+        // keep the take's overall length: a trailing rest out to where its last
+        // rest ended (warped, rounded up to a beat), when that's past the notes
+        def note_end = for values(m = 0) (r in results): if r[2] > m | r[2] | m
+        def rest_end0 = for values(m = #false) (r in rests): if expr_end(r) && (!m || expr_end(r) > m) | expr_end(r) | m
+        def trailing:
+          cond
+          | !rest_end0: []
+          | ~else:
+              def re = rkt.#{exact->inexact}(rkt.#{ceiling}(warp(rest_end0)))
+              if re > note_end
+              | block:
+                  def last = rests.filter(~keep: fun (r): expr_end(r) == rest_end0)[0]
+                  def base = remove_from_id_ctxt(last, #'interval)
+                  [set_ctxt(base, get_ctxt(base) ++ ['interval $(Syntax.make(note_end)) $(Syntax.make(re))'])]
+              | []
+        [delete_exprs(notes ++ rests ++ others)] ++ hammered ++ others.map(fun (e): rewarp(e, warp)) ++ trailing

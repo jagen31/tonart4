@@ -9,9 +9,11 @@ import:
   "organ.rhm"
   "harmony.rhm"
   "registration.rhm"
+  "hammer.rhm"
 export:
   all_from(.facade)
   all_from(.lib)
   all_from(.organ)
   all_from(.harmony)
   all_from(.registration)
+  all_from(.hammer)

@@ -151,7 +151,9 @@ meta:
   // \epsfile for EPS (transparent, correct colours), \image for PNG
   fun image_markup(path):
     def cmd = if ends_with(path, ".eps") | "\\epsfile" | "\\image"
-    "^\\markup { \\override #'(background-color . #f) \\with-dimensions #'(-2 . 2) #'(0 . 6) \\center-align "
+    // REAL dimensions (no \\with-dimensions): the dancer line reserves each
+    // figure's actual width, so neighbours never overlap and stack up
+    "^\\markup { \\override #'(background-color . #f) \\center-align "
       +& cmd +& " #Y #6 #\"" +& path +& "\" }"
 
   // is `e` a note (vs a rest)?
@@ -179,9 +181,9 @@ meta:
       if i == 0 | chord +& d | acc +& "~ " +& chord +& d
 
   // rest(s) spanning `dur` quarters from `start`, split at barlines (no ties)
-  fun rest_token(dur, start, bar_len):
+  fun rest_token(dur, start, bar_len, sym = "r"):
     for values(acc = "") (d in duration_to_lily_bar(dur, start, bar_len), i in 0 ..):
-      if i == 0 | "r" +& d | acc +& " r" +& d
+      if i == 0 | sym +& d | acc +& " " +& sym +& d
   // note forms sharing one [start, end] are a chord; returns
   // [start, end, [note, ...]] groups sorted by start then end
   fun chord_groups(events):
@@ -209,13 +211,19 @@ meta:
       | idx: (for values(acc = []) (v in voices, i in 0 ..): acc ++ [if i == idx | v ++ [g] | v])
       | ~else: voices ++ [[g]]
   // one voice's groups (non-overlapping, sorted) -> tokens, filling gaps in
-  // [t0, t1] with rests
-  fun voice_body(groups, bar_len, t0, t1, texts = []):
+  // [t0, t1] with rests.  A SECONDARY voice (`secondary`: an overlap split it
+  // off the staff's main line) fills its leading / trailing gaps and any gap of
+  // 2+ beats with invisible spacers instead -- otherwise one held note anywhere
+  // litters the whole staff with a second voice's rests.  Its short gaps, where
+  // it's actually moving, keep real rests so its rhythm reads.
+  fun voice_body(groups, bar_len, t0, t1, texts = [], secondary = #false):
+    fun gap_sym(len, leading): if secondary && (leading || len >= 2) | "s" | "r"
     def result:
       for values(st = ["", t0]) (g in groups, gi in 0 ..):
         def acc = st[0]
         def cursor = st[1]
-        def lead = if g[0] > cursor | rest_token(g[0] - cursor, cursor, bar_len) +& " " | ""
+        def gap = g[0] - cursor
+        def lead = if gap > 0 | rest_token(gap, cursor, bar_len, gap_sym(gap, gi == 0)) +& " " | ""
         def tok0 = if g[2].length() > 1 | chord_token(g[2], bar_len) | note_token(g[2][0], bar_len)
         // hang any performance text that sounds over this group on its note
         def nexts = if gi + 1 < groups.length() | groups[gi + 1][0] | (t1 + 1)
@@ -224,9 +232,10 @@ meta:
         [if acc == "" | piece | acc +& " " +& piece, g[1]]
     def acc = result[0]
     def cursor = result[1]
+    def tail_sym = if secondary | "s" | "r"
     cond
-    | t1 > cursor && acc == "": rest_token(t1 - cursor, cursor, bar_len)
-    | t1 > cursor: acc +& " " +& rest_token(t1 - cursor, cursor, bar_len)
+    | t1 > cursor && acc == "": rest_token(t1 - cursor, cursor, bar_len, tail_sym)
+    | t1 > cursor: acc +& " " +& rest_token(t1 - cursor, cursor, bar_len, tail_sym)
     | ~else: acc
   fun join_str(xs, sep):
     for values(acc = "") (x in xs, i in 0 ..):
@@ -255,7 +264,7 @@ meta:
         if voices.length() <= 1
         | voice_body(voices[0], bar_len, t0, t1, texts)
         | "<< " +& join_str((for List (v in voices, vi in 0 ..):
-                               "{ " +& voice_body(v, bar_len, t0, t1, (if vi == 0 | texts | [])) +& " }"),
+                               "{ " +& voice_body(v, bar_len, t0, t1, (if vi == 0 | texts | []), vi > 0) +& " }"),
                             " \\\\ ") +& " >>"
 
   // invisible spacer skips spanning `dur` quarters, the first carrying
@@ -267,11 +276,12 @@ meta:
   // a parallel voice of skips that places each image at its exact beat:
   // a markup-less lead-in to the first image, then one skip per image
   // running to the next image's start (art3's "dance voice")
-  fun image_skip_voice(imgs, voice_end):
+  // `from`: the time the staff's music starts at, so the line stays in step
+  fun image_skip_voice(imgs, voice_end, from = 0):
     def sorted = imgs.sort(fun (a, b): (expr_start(a) || 0) < (expr_start(b) || 0))
     def n = sorted.length()
     def t0 = expr_start(sorted[0]) || 0
-    def lead = if t0 > 0 | skip_tokens(t0, "") +& " " | ""
+    def lead = if t0 > from | skip_tokens(t0 - from, "") +& " " | ""
     def rest:
       for values(acc = "") (im in sorted, i in 0 ..):
         def s = expr_start(im) || 0
@@ -338,14 +348,23 @@ meta:
       def notevoice = notes_to_lilypond(vnotes, bar_len, gt0, (if i == 0 | texts | []))
       // a sung voice is named so `\lyricsto` can find it
       def sung = if vlyrics.length() > 0 | "\\new Voice = \"" +& vname +& "\" { " +& notevoice +& " }" | notevoice
-      // images ride a parallel skip voice so each lands on its own beat
-      def body:
+      // images (dance figures) ride their OWN line just above the staff: a
+      // Dynamics context of skips, one markup per figure on its beat.  Each
+      // figure reserves its real width plus padding (the \\textLengthOn
+      // mechanism), so dense music spreads out to fit them instead of the
+      // figures colliding and stacking up into a tower; and being off the
+      // staff, they all sit level instead of riding up over high notes.
+      def dancers:
         if vimgs.length() > 0
         | (block:
              def vend = for values(mx = 0) (e in vnotes): def en = expr_end(e); if en && en > mx | en | mx
-             "<< { " +& sung +& " } { " +& image_skip_voice(vimgs, vend) +& " } >>")
-        | sung
-      def staff = "    \\new Staff { \\clef " +& clef_for(vnotes) +& " " +& tprefix +& body +& " }\n"
+             // staff-affinity DOWN: hug ITS staff (below), not float between staves
+             "    \\new Dynamics \\with { \\override VerticalAxisGroup.staff-affinity = #DOWN "
+               +& "\\override TextScript.extra-spacing-width = #'(-0.75 . 0.75) "
+               +& "\\override TextScript.extra-spacing-height = #'(-inf.0 . +inf.0) } { "
+               +& image_skip_voice(vimgs, vend, gt0) +& " }\n")
+        | ""
+      def staff = dancers +& "    \\new Staff { \\clef " +& clef_for(vnotes) +& " " +& tprefix +& sung +& " }\n"
       def lyr:
         if vlyrics.length() > 0
         | "    \\new Lyrics \\lyricsto \"" +& vname +& "\" { " +& join_str(vlyrics.map(lyric_token), " ") +& " }\n"
@@ -373,8 +392,17 @@ meta:
     notes_to_lilypond(context_ref_all(ctxt, #'note) ++ context_ref_all(ctxt, #'music_rest),
                       bar_length(ctxt))
   // a complete LilyPond document wrapping already-built staff text
+  //
+  // `Forbid_line_break_engraver` is removed: it forbids a line break wherever
+  // anything (a note OR a spacer skip) is held across the barline, and our
+  // generated parts are full of those -- off-beat pose spacers, a second
+  // voice's offset skips, hammered notes that cross the bar.  With it in, one
+  // such hold every bar meant NO legal break anywhere: the whole piece came
+  // out as a single system, scaled down to nothing.  Breaks still only fall
+  // on barlines.
   fun ly_document_staves(staves):
-    "\\version \"2.24.0\"\n\\score {\n  <<\n" +& staves +& "  >>\n  \\layout { }\n}\n"
+    "\\version \"2.24.0\"\n\\score {\n  <<\n" +& staves +& "  >>\n"
+      +& "  \\layout { \\context { \\Voice \\remove \"Forbid_line_break_engraver\" } }\n}\n"
   // wrap a single staff body in a complete document
   fun ly_document(body):
     ly_document_staves("    \\new Staff { \\clef treble " +& body +& " }\n")
