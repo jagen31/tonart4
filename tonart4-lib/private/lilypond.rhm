@@ -34,7 +34,7 @@ export:
     time_sig_info
 
 // an `image "path"` hangs a picture above the staff at its interval start,
-// in its voice (e.g. a danceart dancer rendered to a PNG)
+// in its voice (e.g. a tanzart dancer rendered to a PNG)
 define_object image
 
 // a `perf_text "…"` hangs bold performance text above the TOP staff
